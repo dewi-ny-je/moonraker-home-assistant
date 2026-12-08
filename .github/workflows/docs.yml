@@ -1,0 +1,50 @@
+name: Docs
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build docs
+    runs-on: "ubuntu-latest"
+    steps:
+      - name: "Checkout the repository"
+        uses: "actions/checkout@v7"
+      - name: "Set up Python"
+        uses: "actions/setup-python@v7"
+        with:
+          python-version: "3.14"
+      - name: "Install requirements"
+        run: python3 -m pip install -r docs/requirements.txt
+      - name: "Build"
+        run: scripts/docs_build
+
+  docs-updated:
+    name: Docs updated
+    runs-on: "ubuntu-latest"
+    steps:
+      - name: "Checkout the repository"
+        uses: "actions/checkout@v7"
+        with:
+          fetch-depth: 0
+      - name: "Require docs for code changes"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          SKIP: ${{ contains(github.event.pull_request.labels.*.name, 'no-docs-needed') }}
+        run: |
+          if [ "$SKIP" = "true" ]; then
+            echo "Label no-docs-needed is set, skipping."
+            exit 0
+          fi
+          changed=$(git diff --name-only "$BASE...$HEAD")
+          if echo "$changed" | grep -q '^custom_components/' \
+             && ! echo "$changed" | grep -qE '^(docs/|README\.md$)'; then
+            echo "::error::custom_components/ changed but docs/ and README.md did not. Update the docs, or ask a maintainer to add the no-docs-needed label."
+            exit 1
+          fi
+          echo "Docs check passed."

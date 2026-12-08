@@ -25,7 +25,7 @@ Place tests beside their feature under `tests/` and name files `test_<feature>.p
 
 ## Commit & Pull Request Guidelines
 
-Write short, imperative commit titles (`Add camera snapshot support`). Before pushing, run `scripts/prepush` (or at minimum `pre-commit run --all-files` and `scripts/test_strict`, plus `scripts/docs_build` for docs changes). PRs should explain user impact, list validation commands run, and link issues (`Fixes #123`) where relevant. Include updated screenshots or docs links for UI changes, and squash noisy work-in-progress commits before review. For version bumps, use `scripts/version_bump ...`, which handles the commit automatically.
+Write short, imperative commit titles (`Add camera snapshot support`). Before pushing, run `scripts/prepush` (or at minimum `pre-commit run --all-files` and `scripts/test_strict`, plus `scripts/docs_build` for docs changes). Document new or changed behaviour in `docs/` (or README) in the same PR; the Docs workflow fails PRs that change `custom_components/` without docs unless a maintainer adds the `no-docs-needed` label. See `docs/development/documentation.md`. PRs should explain user impact, list validation commands run, and link issues (`Fixes #123`) where relevant. Include updated screenshots or docs links for UI changes, and squash noisy work-in-progress commits before review. For version bumps, use `scripts/version_bump ...`, which handles the commit automatically.
 
 ## Codex Workflow
 
