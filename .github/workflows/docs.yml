@@ -45,7 +45,7 @@ jobs:
             echo "Label no-docs-needed is set, skipping."
             exit 0
           fi
-          changed=$(git diff --name-only "$BASE...$HEAD")
+          changed=$(git diff --name-only --no-renames "$BASE...$HEAD")
           if echo "$changed" | grep -q '^custom_components/' \
              && ! echo "$changed" | grep -qE '^(docs/|README\.md$)'; then
             echo "::error::custom_components/ changed but docs/ and README.md did not. Update the docs, or ask a maintainer to add the no-docs-needed label."
