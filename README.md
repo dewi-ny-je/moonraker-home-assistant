@@ -22,6 +22,8 @@ To access the list of all entities and their documentations, look at our [docume
 
 Beta versions (for example `1.14.0b0`) are published as GitHub pre-releases. To try them, enable beta versions for the Moonraker integration in HACS. Maintainers: the release process is described in [docs/development/releases.md](docs/development/releases.md).
 
+Contributors: PRs that add or change features must update the documentation in `docs/`, see [docs/development/documentation.md](docs/development/documentation.md).
+
 ## Hardware Limits
 
 This software seems to have issues working on **FLSUN Speeder Pad** and **Sonic Pad**, so those are unsuported.
