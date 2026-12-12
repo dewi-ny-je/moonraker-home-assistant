@@ -349,7 +349,13 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set sensor platform."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    await coordinator.async_setup_platform(
+        "sensor", _async_setup_entities, entry, async_add_entities
+    )
 
+
+async def _async_setup_entities(coordinator, entry, async_add_entities):
+    """Add the sensor entities."""
     await async_setup_basic_sensor(coordinator, entry, async_add_entities)
     await async_setup_optional_sensors(coordinator, entry, async_add_entities)
     await async_setup_history_sensors(coordinator, entry, async_add_entities)

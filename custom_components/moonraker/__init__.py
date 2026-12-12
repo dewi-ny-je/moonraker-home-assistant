@@ -19,7 +19,11 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    PlatformNotReady,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
@@ -290,6 +294,19 @@ def _moonraker_error_message(result: Any) -> str | None:
     if not isinstance(error, dict):
         return None
     return str(error.get("message") or "unknown error")
+
+
+def _current_task_cancelling() -> bool:
+    """Return True if the running task itself is being cancelled.
+
+    moonraker-api also cancels pending requests when the websocket closes,
+    which is a failed request, not a cancellation of the caller.
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+_WEBSOCKET_CLOSED = "moonraker websocket closed during the request"
 
 
 class _CommandTimedOut(UpdateFailed):
@@ -890,6 +907,10 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
         self._file_details: dict[str, dict[str, Any]] = {}
         # Filename and print state the details were last fetched for
         self._file_details_for: tuple[str, str | None] | None = None
+        # Unique IDs each platform added, so a retried setup skips them
+        self._platform_unique_ids: dict[str, set[str]] = {}
+        # Platforms whose setup failed and is waiting for a retry
+        self._platforms_not_ready: set[str] = set()
         # Lets one job_queue action at a time read and change the queue.
         self.queue_lock = asyncio.Lock()
         client.notification_handler = self._async_handle_notification
@@ -1089,6 +1110,10 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
             if not quiet:
                 _LOGGER.debug(f"Query Result, uuid: {myuuid}: {result}")
             return result
+        except asyncio.CancelledError as exception:
+            if _current_task_cancelling():
+                raise
+            raise UpdateFailed(_WEBSOCKET_CLOSED) from exception
         except Exception as exception:
             # The websocket may still look connected right after the printer
             # went offline, so recheck reachability before reporting.
@@ -1154,6 +1179,10 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
                 result = await self.moonraker.client.call_method(
                     query_path.value, **query_obj
                 )
+        except asyncio.CancelledError as exception:
+            if _current_task_cancelling():
+                raise
+            raise UpdateFailed(_WEBSOCKET_CLOSED) from exception
         except TimeoutError as exception:
             raise _CommandTimedOut(
                 "timed out waiting for the printer, which may still be running "
@@ -1435,7 +1464,36 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
 
     def add_data_updater(self, updater):
         """Update the data."""
-        self.updaters.append(updater)
+        if updater not in self.updaters:
+            self.updaters.append(updater)
+
+    async def async_setup_platform(
+        self, platform: str, setup, entry: ConfigEntry, async_add_entities
+    ) -> None:
+        """Run a platform setup, asking Home Assistant to retry it on failure.
+
+        A query that fails during setup raises PlatformNotReady instead of
+        dropping the platform. A retry skips the entities already added.
+        """
+        added = self._platform_unique_ids.setdefault(platform, set())
+
+        @callback
+        def async_add_new_entities(entities, update_before_add: bool = False):
+            new = [entity for entity in entities if entity.unique_id not in added]
+            added.update(entity.unique_id for entity in new)
+            async_add_entities(new, update_before_add)
+
+        try:
+            await setup(self, entry, async_add_new_entities)
+        except UpdateFailed as err:
+            self._platforms_not_ready.add(platform)
+            raise PlatformNotReady(*err.args) from err
+        if platform in self._platforms_not_ready:
+            self._platforms_not_ready.discard(platform)
+            if self._push_wanted:
+                # Subscribe again to include the objects this setup added.
+                self._subscribed = False
+                self._async_resubscribe()
 
     def load_sensor_data(self, sensor_list):
         """Load sensor data, so we can poll the right object."""

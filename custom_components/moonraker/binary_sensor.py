@@ -31,7 +31,13 @@ class MoonrakerBinarySensorDescription(BinarySensorEntityDescription):
 async def async_setup_entry(hass, entry, async_add_devices):
     """Set up the binary_sensor platform."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    await coordinator.async_setup_platform(
+        "binary_sensor", _async_setup_entities, entry, async_add_devices
+    )
 
+
+async def _async_setup_entities(coordinator, entry, async_add_devices):
+    """Add the binary sensor entities."""
     await async_setup_optional_binary_sensors(coordinator, entry, async_add_devices)
     await async_setup_update_binary_sensors(coordinator, entry, async_add_devices)
     await async_setup_qidi_box_binary_sensors(coordinator, entry, async_add_devices)

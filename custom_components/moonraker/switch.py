@@ -21,7 +21,13 @@ class MoonrakerSwitchSensorDescription(SwitchEntityDescription):
 async def async_setup_entry(hass, entry, async_add_devices):
     """Set up the switch platform."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    await coordinator.async_setup_platform(
+        "switch", _async_setup_entities, entry, async_add_devices
+    )
 
+
+async def _async_setup_entities(coordinator, entry, async_add_devices):
+    """Add the switch entities."""
     await async_setup_power_device(coordinator, entry, async_add_devices)
     await async_setup_output_pin(coordinator, entry, async_add_devices)
 

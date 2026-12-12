@@ -4,20 +4,25 @@ import asyncio
 import logging
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
 from custom_components.moonraker.const import PRINTSTATES
 
 import voluptuous as vol
 
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    PlatformNotReady,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from pytest_homeassistant.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.moonraker import (
     MoonrakerDataUpdateCoordinator,
@@ -2336,4 +2341,156 @@ async def test_full_update_waits_for_new_data_merge(hass):
         await update
 
     assert order == ["new data started", "new data done", "full update"]
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize("send", [False, True])
+async def test_request_cancelled_by_closed_websocket_fails_update(hass, send):
+    """moonraker-api cancelling a request on websocket close is a failed update."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            new_callable=AsyncMock,
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(UpdateFailed, match="websocket closed"),
+    ):
+        if send:
+            await coordinator.async_send_data(METHODS.PRINTER_EMERGENCY_STOP)
+        else:
+            await coordinator.async_fetch_data(METHODS.PRINTER_INFO)
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize("send", [False, True])
+async def test_request_passes_on_own_cancellation(hass, send):
+    """Cancelling the calling task still cancels it."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    started = asyncio.Event()
+
+    async def hang(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=hang):
+        if send:
+            request = coordinator.async_send_data(METHODS.PRINTER_EMERGENCY_STOP)
+        else:
+            request = coordinator.async_fetch_data(METHODS.PRINTER_INFO)
+        task = asyncio.ensure_future(request)
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_platform_retry_skips_added_entities(hass):
+    """A failed platform setup asks for a retry that adds only new entities."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    first = SimpleNamespace(unique_id="first")
+    second = SimpleNamespace(unique_id="second")
+    add_entities = MagicMock()
+
+    async def failing_setup(coord, entry, async_add_entities):
+        async_add_entities([first])
+        raise UpdateFailed("websocket closed")
+
+    async def setup(coord, entry, async_add_entities):
+        async_add_entities([first, second])
+
+    with pytest.raises(PlatformNotReady, match="websocket closed"):
+        await coordinator.async_setup_platform(
+            "sensor", failing_setup, config_entry, add_entities
+        )
+    with patch.object(coordinator, "_async_resubscribe") as resubscribe:
+        await coordinator.async_setup_platform(
+            "sensor", setup, config_entry, add_entities
+        )
+        await coordinator.async_setup_platform(
+            "sensor", setup, config_entry, add_entities
+        )
+
+    assert add_entities.call_args_list == [
+        call([first], False),
+        call([second], False),
+        call([], False),
+    ]
+    resubscribe.assert_called_once()
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_platform_retry_before_push_does_not_subscribe(hass):
+    """A retry that succeeds before push updates start leaves them alone."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    coordinator._push_wanted = False
+
+    async def failing_setup(coord, entry, async_add_entities):
+        raise UpdateFailed
+
+    async def setup(coord, entry, async_add_entities):
+        pass
+
+    with pytest.raises(PlatformNotReady):
+        await coordinator.async_setup_platform(
+            "light", failing_setup, config_entry, MagicMock()
+        )
+    with patch.object(coordinator, "_async_resubscribe") as resubscribe:
+        await coordinator.async_setup_platform(
+            "light", setup, config_entry, MagicMock()
+        )
+
+    resubscribe.assert_not_called()
+    assert await async_unload_entry(hass, config_entry)
+
+
+def test_add_data_updater_once():
+    """An updater added again by a retried platform setup runs once."""
+    coordinator = SimpleNamespace(updaters=[])
+
+    async def updater(coord):
+        return {}
+
+    MoonrakerDataUpdateCoordinator.add_data_updater(coordinator, updater)
+    MoonrakerDataUpdateCoordinator.add_data_updater(coordinator, updater)
+
+    assert coordinator.updaters == [updater]
+
+
+async def test_platform_setup_retried_after_websocket_closed(
+    hass, get_default_api_response, caplog
+):
+    """A setup query cancelled by a closed websocket retries the platform."""
+    failed = False
+
+    async def call_method(method, **kwargs):
+        nonlocal failed
+        if method == METHODS.PRINTER_OBJECTS_LIST.value and not failed:
+            failed = True
+            raise asyncio.CancelledError
+        return get_default_api_response
+
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=call_method):
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+        not_ready = [
+            record
+            for record in caplog.records
+            if "not ready yet" in record.getMessage()
+        ]
+        assert len(not_ready) == 1
+        platform = not_ready[0].name.rsplit(".", 1)[-1]
+        before = set(hass.states.async_entity_ids(platform))
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+        await hass.async_block_till_done()
+
+    assert set(hass.states.async_entity_ids(platform)) > before
+    assert "does not generate unique IDs" not in caplog.text
     assert await async_unload_entry(hass, config_entry)
