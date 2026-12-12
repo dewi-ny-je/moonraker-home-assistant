@@ -120,6 +120,9 @@ This suppresses the normal warning/error noise for intentionally powered-off pri
 If a request fails while the connection still looks open, the endpoint is checked again, so a printer that was just switched off is also handled quietly.
 Failures unrelated to reachability are still logged as errors.
 
+If the connection drops while Home Assistant is still adding a printer's entities, for example during a busy startup, some entities can't be set up.
+The integration then logs a warning and reloads that printer 30 seconds later to add them, so no manual reload is needed.
+
 Klipper Not Ready
 -------------------------------------
 
