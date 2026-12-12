@@ -61,6 +61,9 @@ from .sensor import SENSORS
 # How long send_gcode with wait: false waits for the printer to reject a script
 GCODE_REJECT_WINDOW = 5
 
+# Seconds before reloading an entry whose platform setup lost the connection
+SETUP_RELOAD_DELAY = 30
+
 # Only checks wait: Home Assistant adds the action's target fields to the data
 SEND_GCODE_SCHEMA = vol.Schema(
     {vol.Optional("wait", default=True): cv.boolean}, extra=vol.ALLOW_EXTRA
@@ -290,6 +293,16 @@ def _moonraker_error_message(result: Any) -> str | None:
     if not isinstance(error, dict):
         return None
     return str(error.get("message") or "unknown error")
+
+
+def _cancelled_by_caller() -> bool:
+    """Return whether the running task itself is being cancelled.
+
+    moonraker-api cancels the requests still waiting when its websocket
+    closes, which raises CancelledError in tasks nobody cancelled.
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 class _CommandTimedOut(UpdateFailed):
@@ -544,6 +557,26 @@ def _resolve_printers(
     return targets
 
 
+def _schedule_setup_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload an entry whose platforms may have skipped entities.
+
+    Platform setup can't ask Home Assistant to retry, so a fetch that failed
+    there would leave the entities it was for missing until a reload.
+    """
+    _LOGGER.warning(
+        "Lost the connection to %s while setting up its entities; "
+        "reloading in %s seconds to add the missing ones",
+        entry.title,
+        SETUP_RELOAD_DELAY,
+    )
+
+    @callback
+    def _reload(_now) -> None:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    entry.async_on_unload(async_call_later(hass, SETUP_RELOAD_DELAY, _reload))
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up this integration using UI."""
 
@@ -614,10 +647,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     for platform in PLATFORMS:
         coordinator.platforms.append(platform)
 
+    coordinator.setting_up_platforms = True
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     finally:
+        coordinator.setting_up_platforms = False
         coordinator.clear_setup_cache()
+    if coordinator.setup_fetch_failed:
+        _schedule_setup_reload(hass, entry)
     # The platforms have added every object they need, so subscribe to them.
     coordinator.async_start_push()
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -869,6 +906,9 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
         self._printer_objects_list: dict[str, Any] | None = None
         self._config_settings: dict[str, Any] | None = None
         self._setup_cache_lock = asyncio.Lock()
+        # Set while the platforms are set up, and whether a fetch failed then
+        self.setting_up_platforms = False
+        self.setup_fetch_failed = False
         # Moonraker system information, fetched once per entry
         self._system_info: dict[str, Any] | None = None
         # Counts Klippy disconnect notifications
@@ -1063,6 +1103,14 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
     async def _async_fetch_data(
         self, query_path: METHODS, query_object, quiet: bool = False
     ):
+        try:
+            return await self._async_query(query_path, query_object, quiet)
+        except UpdateFailed:
+            if self.setting_up_platforms:
+                self.setup_fetch_failed = True
+            raise
+
+    async def _async_query(self, query_path: METHODS, query_object, quiet: bool):
         myuuid = str(uuid.uuid4())
         _LOGGER.debug(f"fetching data, uuid: {myuuid}, from: {query_path.value}")
         _LOGGER.debug(f"fetching, uuid: {myuuid}, object: {query_object}")
@@ -1089,7 +1137,9 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
             if not quiet:
                 _LOGGER.debug(f"Query Result, uuid: {myuuid}: {result}")
             return result
-        except Exception as exception:
+        except (Exception, asyncio.CancelledError) as exception:
+            if isinstance(exception, asyncio.CancelledError) and _cancelled_by_caller():
+                raise
             # The websocket may still look connected right after the printer
             # went offline, so recheck reachability before reporting.
             if _quiet_unreachable_logs(
@@ -1099,6 +1149,10 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
                 _entry_port(self.config_entry),
             ):
                 raise self._unreachable_error() from exception
+            if isinstance(exception, asyncio.CancelledError):
+                raise UpdateFailed(
+                    "the connection to moonraker closed before it answered"
+                ) from exception
             raise UpdateFailed() from exception
 
     async def _async_restart_client(self) -> None:
@@ -1158,6 +1212,12 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
             raise _CommandTimedOut(
                 "timed out waiting for the printer, which may still be running "
                 "the command"
+            ) from exception
+        except asyncio.CancelledError as exception:
+            if _cancelled_by_caller():
+                raise
+            raise UpdateFailed(
+                "the connection to moonraker closed before it answered"
             ) from exception
         except Exception as exception:
             raise UpdateFailed() from exception

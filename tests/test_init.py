@@ -17,9 +17,11 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from pytest_homeassistant.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.moonraker import (
+    SETUP_RELOAD_DELAY,
     MoonrakerDataUpdateCoordinator,
     _async_is_tcp_reachable,
     _build_thumbnail_path,
@@ -2336,4 +2338,95 @@ async def test_full_update_waits_for_new_data_merge(hass):
         await update
 
     assert order == ["new data started", "new data done", "full update"]
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize("method", ["async_fetch_data", "async_send_data"])
+async def test_request_cancelled_by_closed_websocket(hass, method):
+    """A request the library cancels when its websocket closes fails normally."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        pytest.raises(UpdateFailed, match="closed before it answered"),
+    ):
+        await getattr(coordinator, method)(METHODS.PRINTER_INFO)
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize("method", ["async_fetch_data", "async_send_data"])
+async def test_request_cancelled_by_caller_propagates(hass, method):
+    """Cancelling the task that waits for a request still cancels it."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    started = asyncio.Event()
+
+    async def wait_forever(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=wait_forever):
+        task = hass.async_create_task(
+            getattr(coordinator, method)(METHODS.PRINTER_INFO)
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_reloads_after_connection_lost_in_platform_setup(
+    hass, caplog, get_default_api_response
+):
+    """A fetch that fails while platforms set up reloads the entry later."""
+    calls = {"history": 0}
+
+    async def call_method(method, **_kwargs):
+        if method == METHODS.SERVER_HISTORY_TOTALS.value:
+            calls["history"] += 1
+            if calls["history"] == 1:
+                raise asyncio.CancelledError
+        return get_default_api_response
+
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    with (
+        patch("moonraker_api.MoonrakerClient.call_method", side_effect=call_method),
+        caplog.at_level(logging.WARNING),
+    ):
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+        first = hass.data[DOMAIN][config_entry.entry_id]
+        assert first.setup_fetch_failed
+        assert "reloading in" in caplog.text
+        assert hass.states.get("sensor.mainsail_totals_jobs") is None
+
+        async_fire_time_changed(
+            hass, dt_util.utcnow() + timedelta(seconds=SETUP_RELOAD_DELAY + 1)
+        )
+        await hass.async_block_till_done()
+
+    second = hass.data[DOMAIN][config_entry.entry_id]
+    assert second is not first
+    assert not second.setup_fetch_failed
+    assert hass.states.get("sensor.mainsail_totals_jobs").state == "3"
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_without_failures_does_not_reload(hass):
+    """A clean setup schedules no reload."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    assert not coordinator.setup_fetch_failed
+
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=SETUP_RELOAD_DELAY + 1)
+    )
+    await hass.async_block_till_done()
+
+    assert hass.data[DOMAIN][config_entry.entry_id] is coordinator
     assert await async_unload_entry(hass, config_entry)
