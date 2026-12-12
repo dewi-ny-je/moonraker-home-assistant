@@ -595,6 +595,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     except ConfigEntryNotReady:
         await api.stop()
         raise
+    except asyncio.CancelledError as exc:
+        if (task := asyncio.current_task()) and task.cancelling():
+            raise
+        # moonraker-api cancelled the request because the websocket closed.
+        await api.stop()
+        raise ConfigEntryNotReady(
+            f"Connection to {url}:{port} lost during setup"
+        ) from exc
     except Exception as exc:
         _LOGGER.warning("Cannot configure moonraker instance")
         await api.stop()
@@ -625,7 +633,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         _LOGGER.warning(
             "Connection to moonraker lost during platform setup, retrying setup"
         )
-        await async_unload_entry(hass, entry)
+        if not await async_unload_entry(hass, entry):
+            # The retry creates a new client and coordinator, so drop these.
+            await api.stop()
+            hass.data[DOMAIN].pop(entry.entry_id, None)
         raise ConfigEntryNotReady(f"Connection to {url}:{port} lost during setup")
     # The platforms have added every object they need, so subscribe to them.
     coordinator.async_start_push()

@@ -2417,3 +2417,69 @@ async def test_cancelled_caller_is_not_a_lost_request(hass, send):
     assert coordinator.lost_requests == 0
 
     assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_setup_retries_when_connection_drops_during_printer_info(hass):
+    """A printer.info request lost to a websocket drop retries the entry."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            side_effect=asyncio.CancelledError,
+        ),
+        patch("custom_components.moonraker.MoonrakerApiClient.stop") as mock_stop,
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    mock_stop.assert_awaited()
+
+
+async def test_setup_retry_cleans_up_when_platform_unload_fails(
+    hass, get_default_api_response
+):
+    """The client and coordinator are dropped even if a platform won't unload."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+
+    async def _drop_history(method, **_kwargs):
+        if method == METHODS.SERVER_HISTORY_TOTALS.value:
+            raise asyncio.CancelledError
+        return get_default_api_response
+
+    with (
+        patch("moonraker_api.MoonrakerClient.call_method", side_effect=_drop_history),
+        patch(
+            "custom_components.moonraker.async_unload_entry",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch("custom_components.moonraker.MoonrakerApiClient.stop") as mock_stop,
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert config_entry.entry_id not in hass.data[DOMAIN]
+    mock_stop.assert_awaited()
+
+
+async def test_cancelled_setup_is_not_retried(hass):
+    """Cancelling setup itself while printer.info runs still cancels it."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    started = asyncio.Event()
+
+    async def _never_answers(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=_never_answers):
+        task = hass.async_create_task(async_setup_entry(hass, config_entry))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
