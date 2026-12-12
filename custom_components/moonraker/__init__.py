@@ -614,10 +614,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     for platform in PLATFORMS:
         coordinator.platforms.append(platform)
 
+    lost_before_setup = coordinator.lost_requests
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     finally:
         coordinator.clear_setup_cache()
+    if coordinator.lost_requests != lost_before_setup:
+        # Some platforms skipped or failed part of their setup, so set the
+        # whole entry up again instead of running with missing entities.
+        _LOGGER.warning(
+            "Connection to moonraker lost during platform setup, retrying setup"
+        )
+        await async_unload_entry(hass, entry)
+        raise ConfigEntryNotReady(f"Connection to {url}:{port} lost during setup")
     # The platforms have added every object they need, so subscribe to them.
     coordinator.async_start_push()
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -873,6 +882,8 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
         self._system_info: dict[str, Any] | None = None
         # Counts Klippy disconnect notifications
         self._klippy_down_count = 0
+        # Counts requests lost to a websocket drop
+        self.lost_requests = 0
         # Push updates: set once the status subscription is wanted (after
         # setup), so it is restored when Klippy restarts or we reconnect.
         self._push_wanted = False
@@ -1089,6 +1100,10 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
             if not quiet:
                 _LOGGER.debug(f"Query Result, uuid: {myuuid}: {result}")
             return result
+        except asyncio.CancelledError as exception:
+            if (task := asyncio.current_task()) and task.cancelling():
+                raise
+            raise self._lost_request_error() from exception
         except Exception as exception:
             # The websocket may still look connected right after the printer
             # went offline, so recheck reachability before reporting.
@@ -1119,6 +1134,14 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
             raise UpdateFailed(
                 f"could not reconnect to moonraker: {exception!r}"
             ) from exception
+
+    def _lost_request_error(self) -> UpdateFailed:
+        """Count a request cancelled by a websocket drop and build its failure.
+
+        moonraker-api cancels pending requests when its run loop ends.
+        """
+        self.lost_requests += 1
+        return UpdateFailed("connection to moonraker lost while waiting for a reply")
 
     def _unreachable_error(self) -> UpdateFailed:
         """Build the refresh failure for an unreachable Moonraker endpoint."""
@@ -1154,6 +1177,10 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
                 result = await self.moonraker.client.call_method(
                     query_path.value, **query_obj
                 )
+        except asyncio.CancelledError as exception:
+            if (task := asyncio.current_task()) and task.cancelling():
+                raise
+            raise self._lost_request_error() from exception
         except TimeoutError as exception:
             raise _CommandTimedOut(
                 "timed out waiting for the printer, which may still be running "
