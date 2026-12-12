@@ -36,7 +36,13 @@ class MoonrakerNumberSensorDescription(NumberEntityDescription):
 async def async_setup_entry(hass, entry, async_add_devices):
     """Set up the number platform."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    await coordinator.async_setup_platform(
+        "number", _async_setup_entities, entry, async_add_devices
+    )
 
+
+async def _async_setup_entities(coordinator, entry, async_add_devices):
+    """Add the number entities."""
     await async_setup_output_pin(coordinator, entry, async_add_devices)
     await async_setup_temperature_target(coordinator, entry, async_add_devices)
     await async_setup_speed_factor(coordinator, entry, async_add_devices)

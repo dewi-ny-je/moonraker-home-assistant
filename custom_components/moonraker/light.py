@@ -25,7 +25,13 @@ class MoonrakerLightSensorDescription(LightEntityDescription):
 async def async_setup_entry(hass, entry, async_add_devices):
     """Set up the light platform."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    await coordinator.async_setup_platform(
+        "light", _async_setup_entities, entry, async_add_devices
+    )
 
+
+async def _async_setup_entities(coordinator, entry, async_add_devices):
+    """Add the light entities."""
     await async_setup_light(coordinator, entry, async_add_devices)
 
 
