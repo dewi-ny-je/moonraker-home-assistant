@@ -17,6 +17,7 @@ from homeassistant.exceptions import (
     PlatformNotReady,
 )
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
@@ -2424,6 +2425,39 @@ async def test_setup_platform_retry_skips_added_entities(hass):
     assert await async_unload_entry(hass, config_entry)
 
 
+async def test_setup_platform_retry_waits_for_running_subscribe(hass):
+    """A retry subscribes again after a subscribe request already running."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    release = asyncio.Event()
+
+    async def running_subscribe():
+        await release.wait()
+
+    async def failing_setup(coord, entry, async_add_entities):
+        raise UpdateFailed
+
+    async def setup(coord, entry, async_add_entities):
+        coord.add_query_objects("new_object", None)
+
+    with pytest.raises(PlatformNotReady):
+        await coordinator.async_setup_platform(
+            "fan", failing_setup, config_entry, MagicMock()
+        )
+    coordinator._subscribe_task = hass.async_create_task(running_subscribe())
+    with patch.object(coordinator, "async_subscribe", AsyncMock()) as subscribe:
+        retry = hass.async_create_task(
+            coordinator.async_setup_platform("fan", setup, config_entry, MagicMock())
+        )
+        await asyncio.sleep(0)
+        subscribe.assert_not_called()
+        release.set()
+        await retry
+        await hass.async_block_till_done()
+
+    subscribe.assert_awaited_once()
+    assert await async_unload_entry(hass, config_entry)
+
+
 async def test_setup_platform_retry_before_push_does_not_subscribe(hass):
     """A retry that succeeds before push updates start leaves them alone."""
     config_entry, coordinator = await _setup_coordinator(hass)
@@ -2465,32 +2499,51 @@ async def test_platform_setup_retried_after_websocket_closed(
     hass, get_default_api_response, caplog
 ):
     """A setup query cancelled by a closed websocket retries the platform."""
+    entity_registry = er.async_get(hass)
+
+    def sensor_ids(config_entry):
+        return {
+            entry.entity_id
+            for entry in er.async_entries_for_config_entry(
+                entity_registry, config_entry.entry_id
+            )
+            if entry.domain == "sensor"
+        }
+
+    with patch(
+        "moonraker_api.MoonrakerClient.call_method",
+        return_value=get_default_api_response,
+    ):
+        clean_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="a")
+        clean_entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(clean_entry.entry_id)
+        await hass.async_block_till_done()
+    expected = len(sensor_ids(clean_entry))
+    assert await hass.config_entries.async_remove(clean_entry.entry_id)
+    await hass.async_block_till_done()
+
     failed = False
 
     async def call_method(method, **kwargs):
         nonlocal failed
-        if method == METHODS.PRINTER_OBJECTS_LIST.value and not failed:
+        if method == METHODS.SERVER_HISTORY_TOTALS.value and not failed:
             failed = True
             raise asyncio.CancelledError
         return get_default_api_response
 
-    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="b")
     config_entry.add_to_hass(hass)
     with patch("moonraker_api.MoonrakerClient.call_method", side_effect=call_method):
         assert await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
-        not_ready = [
-            record
-            for record in caplog.records
-            if "not ready yet" in record.getMessage()
-        ]
-        assert len(not_ready) == 1
-        platform = not_ready[0].name.rsplit(".", 1)[-1]
-        before = set(hass.states.async_entity_ids(platform))
+        assert "Platform moonraker not ready yet" in caplog.text
+        assert hass.states.get("sensor.mainsail_totals_jobs") is None
+        assert 0 < len(sensor_ids(config_entry)) < expected
 
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
         await hass.async_block_till_done()
 
-    assert set(hass.states.async_entity_ids(platform)) > before
+    assert hass.states.get("sensor.mainsail_totals_jobs").state == "3"
+    assert len(sensor_ids(config_entry)) == expected
     assert "does not generate unique IDs" not in caplog.text
     assert await async_unload_entry(hass, config_entry)

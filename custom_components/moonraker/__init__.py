@@ -1491,8 +1491,11 @@ class MoonrakerDataUpdateCoordinator(DataUpdateCoordinator):
         if platform in self._platforms_not_ready:
             self._platforms_not_ready.discard(platform)
             if self._push_wanted:
-                # Subscribe again to include the objects this setup added.
-                self._subscribed = False
+                # Subscribe again to include the objects this setup added,
+                # after any subscribe request that was sent without them.
+                task = self._subscribe_task
+                if task is not None and not task.done():
+                    await asyncio.wait([task])
                 self._async_resubscribe()
 
     def load_sensor_data(self, sensor_list):
