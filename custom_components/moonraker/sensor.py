@@ -23,6 +23,7 @@ from homeassistant.const import (
 from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from . import qidi_box
 from .const import (
     DOMAIN,
     METHODS,
@@ -63,20 +64,7 @@ class MoonrakerSensorDescription(SensorEntityDescription):
     unit: str | None = None
     device_class: str | None = None
     subscriptions: list | None = None
-
-
-@dataclass(frozen=True)
-class U1ExtruderFilamentSensorDescription(MoonrakerSensorDescription):
-    """Class describing U1 filament color sensor, with an additional extra_state_fn."""
-
     extra_state_fn: Callable = lambda sensor: None
-
-
-@dataclass(frozen=True)
-class MoonrakerAttributesSensorDescription(MoonrakerSensorDescription):
-    """Sensor description with an extra_state_fn for state attributes."""
-
-    extra_state_fn: Callable = lambda sensor: {}
 
 
 SENSORS: tuple[MoonrakerSensorDescription, ...] = (
@@ -136,7 +124,7 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
     MoonrakerSensorDescription(
         key="filename",
         name="Filename",
-        value_fn=lambda sensor: sensor.empty_result_when_not_printing(
+        value_fn=lambda sensor: sensor.empty_result_when_standby(
             sensor.coordinator.data["status"]["print_stats"]["filename"]
         ),
         subscriptions=[("print_stats", "filename")],
@@ -145,13 +133,7 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
         key="print_projected_total_duration",
         name="Print Projected Total Duration",
         value_fn=lambda sensor: sensor.empty_result_when_not_printing(
-            (
-                sensor.coordinator.data["status"]["print_stats"]["print_duration"]
-                / calculate_pct_job(sensor.coordinator.data)
-                if calculate_pct_job(sensor.coordinator.data) != 0
-                else 0
-            )
-            / 3600
+            _seconds_to_hours(calculate_projected_total(sensor.coordinator.data))
         ),
         subscriptions=[
             ("print_stats", "total_duration"),
@@ -167,16 +149,7 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
         key="print_time_left",
         name="Print Time Left",
         value_fn=lambda sensor: sensor.empty_result_when_not_printing(
-            (
-                (
-                    sensor.coordinator.data["status"]["print_stats"]["print_duration"]
-                    / calculate_pct_job(sensor.coordinator.data)
-                    if calculate_pct_job(sensor.coordinator.data) != 0
-                    else 0
-                )
-                - sensor.coordinator.data["status"]["print_stats"]["print_duration"]
-            )
-            / 3600
+            _seconds_to_hours(calculate_time_left(sensor.coordinator.data))
         ),
         subscriptions=[
             ("print_stats", "print_duration"),
@@ -233,7 +206,7 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
     MoonrakerSensorDescription(
         key="print_duration",
         name="Print Duration",
-        value_fn=lambda sensor: sensor.empty_result_when_not_printing(
+        value_fn=lambda sensor: sensor.empty_result_when_standby(
             sensor.coordinator.data["status"]["print_stats"]["print_duration"] / 60,
         ),
         subscriptions=[("print_stats", "print_duration")],
@@ -245,7 +218,7 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
     MoonrakerSensorDescription(
         key="filament_used",
         name="Filament Used",
-        value_fn=lambda sensor: sensor.empty_result_when_not_printing(
+        value_fn=lambda sensor: sensor.empty_result_when_standby(
             sensor.coordinator.data["status"]["print_stats"]["filament_used"] / 1000,
         ),
         subscriptions=[("print_stats", "filament_used")],
@@ -263,6 +236,9 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
             ("display_status", "progress"),
             ("virtual_sdcard", "progress"),
             ("virtual_sdcard", "file_position"),
+            ("virtual_sdcard", "file_size"),
+            ("virtual_sdcard", "plate_index"),
+            ("print_stats", "plateindex"),
         ],
         icon="mdi:percent",
         unit=PERCENTAGE,
@@ -368,7 +344,7 @@ SENSORS: tuple[MoonrakerSensorDescription, ...] = (
         icon="mdi:memory",
         state_class=SensorStateClass.MEASUREMENT,
         unit=PERCENTAGE,
-        suggested_display_precision=2,
+        suggested_display_precision=1,
     ),
 )
 
@@ -385,14 +361,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
     await async_setup_spoolman_sensors(coordinator, entry, async_add_entities)
     await async_setup_u1_sensors(coordinator, entry, async_add_entities)
     await async_setup_mmu_sensors(coordinator, entry, async_add_entities)
+    await async_setup_qidi_box_sensors(coordinator, entry, async_add_entities)
+    await async_setup_print_exception_sensor(coordinator, entry, async_add_entities)
 
 
 async def _machine_system_info_updater(coordinator):
-    return {
-        "system_info": (
-            await coordinator.async_fetch_data(METHODS.MACHINE_SYSTEM_INFO)
-        ).get("system_info", {})
-    }
+    system_info = await coordinator.async_get_system_info()
+    return {"system_info": system_info.get("system_info", {})}
 
 
 async def async_setup_basic_sensor(coordinator, entry, async_add_entities):
@@ -400,6 +375,48 @@ async def async_setup_basic_sensor(coordinator, entry, async_add_entities):
     coordinator.add_data_updater(_machine_system_info_updater)
     coordinator.load_sensor_data(SENSORS)
     async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in SENSORS])
+
+
+def _fan_sensor_descriptions(obj, key, name, fan_status, speed_suffix=""):
+    """Build fan speed and, if reported, RPM sensor descriptions.
+
+    fan_status is the fan's current status from the setup probe.
+    speed_suffix is appended to the speed sensor's key and name only, so the
+    RPM sensor is always <key>_rpm / <name> RPM.
+    """
+    descs = [
+        MoonrakerSensorDescription(
+            key=f"{key}_{speed_suffix.lower()}" if speed_suffix else key,
+            status_key=obj,
+            name=f"{name} {speed_suffix}" if speed_suffix else name,
+            value_fn=lambda sensor: (
+                sensor.coordinator.data["status"][sensor.status_key]["speed"] * 100
+            ),
+            subscriptions=[(obj, "speed")],
+            icon="mdi:fan",
+            unit=PERCENTAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=0,
+        )
+    ]
+
+    if fan_status.get("rpm") is not None:
+        descs.append(
+            MoonrakerSensorDescription(
+                key=f"{key}_rpm",
+                status_key=obj,
+                name=f"{name} RPM",
+                value_fn=lambda sensor: sensor.coordinator.data["status"][
+                    sensor.status_key
+                ]["rpm"],
+                subscriptions=[(obj, "rpm")],
+                icon="mdi:fan",
+                unit=REVOLUTIONS_PER_MINUTE,
+                state_class=SensorStateClass.MEASUREMENT,
+                suggested_display_precision=0,
+            )
+        )
+    return descs
 
 
 async def async_setup_optional_sensors(coordinator, entry, async_add_entities):
@@ -428,8 +445,30 @@ async def async_setup_optional_sensors(coordinator, entry, async_add_entities):
     fan_keys = ["heater_fan", "controller_fan", "fan_generic", "chamber_fan"]
 
     sensors = []
-    object_list = await coordinator.async_fetch_data(METHODS.PRINTER_OBJECTS_LIST)
+    object_list = await coordinator.async_get_printer_objects_list()
     objects = set(object_list.get("objects", []))
+
+    # Some sensors depend on what an object reports (fan RPM, pressure,
+    # humidity, filament width). Query all of those objects at once rather
+    # than one request per object.
+    probe_kinds = {
+        "fan",
+        "temperature_fan",
+        "hall_filament_width_sensor",
+        *environmental_keys,
+        *fan_keys,
+    }
+    probe_query = {
+        obj: None
+        for obj in objects
+        if (obj.split(maxsplit=1) or [""])[0] in probe_kinds
+    }
+    probe_status = {}
+    if probe_query:
+        probe = await coordinator.async_fetch_data(
+            METHODS.PRINTER_OBJECTS_QUERY, {OBJ: probe_query}, quiet=True
+        )
+        probe_status = probe.get("status") or {}
 
     # Build a set of names that already have a generic temperature_sensor <name>
     # This will be used to deduplicate sensors reported both as a generic temperature_sensor
@@ -470,11 +509,7 @@ async def async_setup_optional_sensors(coordinator, entry, async_add_entities):
                 sensors.append(desc)
 
             if split_obj[0] in environmental_keys:
-                query_obj = {OBJ: {obj: None}}
-                result = await coordinator.async_fetch_data(
-                    METHODS.PRINTER_OBJECTS_QUERY, query_obj, quiet=True
-                )
-                env_status = result.get("status", {}).get(obj, {})
+                env_status = probe_status.get(obj) or {}
 
                 if "pressure" in env_status:
                     desc = MoonrakerSensorDescription(
@@ -525,6 +560,15 @@ async def async_setup_optional_sensors(coordinator, entry, async_add_entities):
                         suggested_display_precision=0,
                     )
                     sensors.append(desc)
+
+            if split_obj[0] == "temperature_fan":
+                sensors += _fan_sensor_descriptions(
+                    obj,
+                    f"{split_obj[0]}_{split_obj[1]}",
+                    split_obj[1].replace("_", " ").title(),
+                    probe_status.get(obj) or {},
+                    speed_suffix="Speed",
+                )
         elif split_obj[0] == "mcu":
             if len(split_obj) > 1:
                 key = f"{split_obj[0]}_{split_obj[1]}"
@@ -589,68 +633,19 @@ async def async_setup_optional_sensors(coordinator, entry, async_add_entities):
             )
             sensors.append(desc)
         elif split_obj[0] in fan_keys:
-            desc = MoonrakerSensorDescription(
-                key=f"{split_obj[0]}_{split_obj[1]}",
-                status_key=obj,
-                name=split_obj[1].replace("_", " ").title(),
-                value_fn=lambda sensor: (
-                    sensor.coordinator.data["status"][sensor.status_key]["speed"] * 100
-                ),
-                subscriptions=[(obj, "speed")],
-                icon="mdi:fan",
-                unit=PERCENTAGE,
-                state_class=SensorStateClass.MEASUREMENT,
-                suggested_display_precision=0,
+            sensors += _fan_sensor_descriptions(
+                obj,
+                f"{split_obj[0]}_{split_obj[1]}",
+                split_obj[1].replace("_", " ").title(),
+                probe_status.get(obj) or {},
             )
-            sensors.append(desc)
-
-            query_obj = {OBJ: {obj: ["rpm"]}}
-            fan_data = await coordinator.async_fetch_data(
-                METHODS.PRINTER_OBJECTS_QUERY, query_obj, quiet=True
-            )
-
-            if fan_data.get("status", {}).get(obj, {}).get("rpm"):
-                desc = MoonrakerSensorDescription(
-                    key=f"{split_obj[0]}_{split_obj[1]}_rpm",
-                    status_key=obj,
-                    name=f"{split_obj[1].replace('_', ' ').title()} RPM",
-                    value_fn=lambda sensor: sensor.coordinator.data["status"][
-                        sensor.status_key
-                    ]["rpm"],
-                    subscriptions=[(obj, "rpm")],
-                    icon="mdi:fan",
-                    unit=REVOLUTIONS_PER_MINUTE,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                )
-                sensors.append(desc)
         elif obj == "fan":
-            query_obj = {OBJ: {"fan": ["rpm"]}}
-            fan_data = await coordinator.async_fetch_data(
-                METHODS.PRINTER_OBJECTS_QUERY, query_obj, quiet=True
+            sensors += _fan_sensor_descriptions(
+                obj, obj, "Fan", probe_status.get(obj) or {}, speed_suffix="Speed"
             )
-
-            if fan_data.get("status", {}).get("fan", {}).get("rpm"):
-                desc = MoonrakerSensorDescription(
-                    key="fan_rpm",
-                    name="Fan RPM",
-                    value_fn=lambda sensor: sensor.coordinator.data["status"]["fan"][
-                        "rpm"
-                    ],
-                    subscriptions=[("fan", "rpm")],
-                    icon="mdi:fan",
-                    unit=REVOLUTIONS_PER_MINUTE,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                )
-                sensors.append(desc)
         elif split_obj[0] == "hall_filament_width_sensor":
             # Hall filament width sensor: expose Diameter (mm) and Raw readings
-            query_obj = {OBJ: {obj: None}}
-            result = await coordinator.async_fetch_data(
-                METHODS.PRINTER_OBJECTS_QUERY, query_obj, quiet=True
-            )
-            status = result.get("status", {}).get(obj, {})
+            status = probe_status.get(obj) or {}
 
             base_key = obj.replace(" ", "_")
             base_name = (
@@ -771,7 +766,7 @@ async def async_setup_optional_sensors(coordinator, entry, async_add_entities):
             sensors.append(desc)
 
     coordinator.load_sensor_data(sensors)
-    await coordinator.async_refresh()
+    await coordinator.async_refresh_new_data()
     async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
 
 
@@ -785,6 +780,10 @@ async def async_setup_history_sensors(coordinator, entry, async_add_entities):
     """Set history sensors."""
     history = await coordinator.async_fetch_data(METHODS.SERVER_HISTORY_TOTALS)
     if history.get("error"):
+        _LOGGER.debug(
+            "Moonraker reported an error, skipping history sensors: %s",
+            history["error"],
+        )
         return
 
     coordinator.add_data_updater(_history_updater)
@@ -836,7 +835,7 @@ async def async_setup_history_sensors(coordinator, entry, async_add_entities):
     ]
 
     coordinator.load_sensor_data(sensors)
-    await coordinator.async_refresh()
+    await coordinator.async_refresh_new_data()
     async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
 
 
@@ -859,7 +858,7 @@ async def async_setup_queue_sensors(coordinator, entry, async_add_entities):
             key="queue_state",
             name="Queue State",
             value_fn=lambda sensor: sensor.coordinator.data["queue"]["queue_state"],
-            subscriptions=[("queue_state")],
+            subscriptions=[],
         ),
         MoonrakerSensorDescription(
             key="queue_count",
@@ -867,7 +866,7 @@ async def async_setup_queue_sensors(coordinator, entry, async_add_entities):
             value_fn=lambda sensor: len(
                 sensor.coordinator.data["queue"]["queued_jobs"]
             ),
-            subscriptions=[("queued_jobs")],
+            subscriptions=[],
             icon="mdi:numeric",
             unit="Jobs",
             state_class=SensorStateClass.MEASUREMENT,
@@ -876,8 +875,15 @@ async def async_setup_queue_sensors(coordinator, entry, async_add_entities):
     ]
 
     coordinator.load_sensor_data(sensors)
-    await coordinator.async_refresh()
-    async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
+    await coordinator.async_refresh_new_data()
+    async_add_entities(
+        [
+            (QueueSensor if desc.key == "queue_count" else MoonrakerSensor)(
+                coordinator, entry, desc
+            )
+            for desc in sensors
+        ]
+    )
 
 
 async def _spoolman_updater(coordinator):
@@ -888,6 +894,9 @@ async def async_setup_spoolman_sensors(coordinator, entry, async_add_entities):
     """Spoolman sensors."""
     spoolman = await coordinator.async_fetch_data(METHODS.SERVER_SPOOLMAN_ID)
     if spoolman.get("error") or "spool_id" not in spoolman:
+        _LOGGER.debug(
+            "No spool ID from Moonraker, skipping Spoolman sensors: %s", spoolman
+        )
         return
 
     coordinator.add_data_updater(_spoolman_updater)
@@ -897,12 +906,12 @@ async def async_setup_spoolman_sensors(coordinator, entry, async_add_entities):
             key="spool_id",
             name="Spool ID",
             value_fn=lambda sensor: sensor.coordinator.data["spoolman"].get("spool_id"),
-            subscriptions=[("spool_id")],
+            subscriptions=[],
         ),
     ]
 
     coordinator.load_sensor_data(sensors)
-    await coordinator.async_refresh()
+    await coordinator.async_refresh_new_data()
     async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
 
 
@@ -949,10 +958,8 @@ async def async_setup_u1_sensors(coordinator, entry, async_add_entities):
     sensors = [create_u1_filament_sensor_description(i) for i in range(4)]
 
     coordinator.load_sensor_data(sensors)
-    await coordinator.async_refresh()
-    async_add_entities(
-        [U1ExtruderFilamentSensor(coordinator, entry, desc) for desc in sensors]
-    )
+    await coordinator.async_refresh_new_data()
+    async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
 
 
 def create_u1_filament_sensor_description(extruder_index):
@@ -972,7 +979,7 @@ def create_u1_filament_sensor_description(extruder_index):
                 attributes[field.replace("filament_", "")] = value
         return attributes
 
-    return U1ExtruderFilamentSensorDescription(
+    return MoonrakerSensorDescription(
         key=f"e{extruder_index}_filament_info",
         name=f"E{extruder_index} Filament Info",
         value_fn=_color,
@@ -1020,7 +1027,7 @@ def create_mmu_gate_sensor_description(gate):
                 attributes[name] = value
         return attributes
 
-    return MoonrakerAttributesSensorDescription(
+    return MoonrakerSensorDescription(
         key=f"mmu_gate_{gate}",
         name=f"MMU Gate {gate}",
         value_fn=_material,
@@ -1110,7 +1117,11 @@ def create_mmu_encoder_sensor_description(obj):
 
 async def async_setup_mmu_sensors(coordinator, entry, async_add_entities):
     """Happy Hare MMU sensors."""
-    object_list = await coordinator.async_fetch_data(METHODS.PRINTER_OBJECTS_LIST)
+    try:
+        object_list = await coordinator.async_get_printer_objects_list()
+    except UpdateFailed:
+        _LOGGER.debug("Printer object list failed, don't set up MMU sensors")
+        return
     objects = object_list.get("objects", [])
     if MMU_OBJECT not in objects:
         return
@@ -1134,16 +1145,169 @@ async def async_setup_mmu_sensors(coordinator, entry, async_add_entities):
         if obj.split(maxsplit=1)[:1] == [MMU_ENCODER_OBJECT]
         and len(obj.split(maxsplit=1)) == 2
     )
-    gate_sensors = [
+    sensors.extend(
         create_mmu_gate_sensor_description(gate) for gate in range(num_gates or 0)
+    )
+
+    coordinator.load_sensor_data(sensors)
+    await coordinator.async_refresh_new_data()
+    async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
+
+
+async def async_setup_qidi_box_sensors(coordinator, entry, async_add_entities):
+    """QIDI Box slot filament sensors, one per slot the printer reports."""
+    try:
+        object_list = await coordinator.async_get_printer_objects_list()
+    except UpdateFailed:
+        _LOGGER.debug("Printer object list failed, don't set up QIDI Box sensors")
+        return
+    objects = object_list.get("objects", [])
+    indices = qidi_box.slot_indices(objects)
+    if not indices:
+        return
+
+    sensors = [create_qidi_box_slot_sensor_description(i) for i in indices]
+    if "multi_color_controller" in objects:
+        sensors += QIDI_BOX_CHANGE_SENSORS
+    coordinator.load_sensor_data(sensors)
+    await coordinator.async_refresh_new_data()
+    async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
+
+
+def _qidi_box_status(sensor):
+    """Return the printer's status while the Box reports, else raise KeyError.
+
+    A Box that is off or still starting reports an empty ``box_extras`` while
+    ``save_variables`` keeps the last filaments: those are not loaded spools.
+    """
+    status = sensor.coordinator.data["status"]
+    if not status.get("box_extras"):
+        raise KeyError("box_extras")
+    return status
+
+
+def _qidi_box_warning_attributes(sensor):
+    try:
+        return {"warnings": qidi_box.box_warnings(sensor.coordinator.data["status"])}
+    except KeyError:
+        return {}
+
+
+def create_qidi_box_slot_sensor_description(slot_index):
+    """Create the filament sensor of QIDI Box slot ``slot_index`` (0-based)."""
+
+    def _attributes(sensor):
+        try:
+            return qidi_box.slot_attributes(_qidi_box_status(sensor), slot_index)
+        except KeyError:
+            return {}
+
+    return MoonrakerSensorDescription(
+        key=f"box_slot{slot_index}_filament",
+        name=f"Box Slot {slot_index + 1} Filament",
+        value_fn=lambda sensor: qidi_box.slot_filament(
+            _qidi_box_status(sensor), slot_index
+        ),
+        extra_state_fn=_attributes,
+        subscriptions=[
+            ("box_extras", "boxes"),
+            ("box_extras", "loaded_slot"),
+            ("save_variables", "variables"),
+            (f"box_stepper slot{slot_index}", "runout_button"),
+        ],
+        icon="mdi:printer-3d-nozzle",
+    )
+
+
+QIDI_BOX_CHANGE_SENSORS = [
+    MoonrakerSensorDescription(
+        key="box_filament_change",
+        name="Box Filament Change",
+        value_fn=lambda sensor: qidi_box.change_state(
+            sensor.coordinator.data["status"]
+        ),
+        extra_state_fn=lambda sensor: qidi_box.change_attributes(
+            sensor.coordinator.data["status"]
+        ),
+        subscriptions=[
+            ("multi_color_controller", "task"),
+            ("multi_color_controller", "operation"),
+            ("box_extras", "is_tool_change"),
+            ("box_extras", "loaded_slot"),
+        ],
+        icon="mdi:swap-horizontal-circle-outline",
+    ),
+    MoonrakerSensorDescription(
+        key="box_warnings",
+        name="Box Warnings",
+        value_fn=lambda sensor: len(
+            qidi_box.box_warnings(sensor.coordinator.data["status"])
+        ),
+        extra_state_fn=_qidi_box_warning_attributes,
+        subscriptions=[("multi_color_controller", "box_warning_info")],
+        icon="mdi:alert-outline",
+    ),
+]
+
+
+def _print_exception_message(sensor):
+    """Return the reason the printer gives for stopping, or an empty string."""
+    exception = sensor.coordinator.data["status"]["print_stats"]["exception"]
+    if not isinstance(exception, dict):
+        return ""
+    return exception.get("message") or ""
+
+
+def _print_exception_attributes(sensor):
+    """Return the exception's id and level, so automations need not match text."""
+    exception = sensor.coordinator.data["status"]["print_stats"].get("exception")
+    if not isinstance(exception, dict):
+        return {}
+    return {key: exception[key] for key in ("id", "level") if key in exception}
+
+
+async def async_setup_print_exception_sensor(coordinator, entry, async_add_entities):
+    """Set up the print exception sensor on printers that report one.
+
+    `print_stats.exception` is not an upstream Klipper field. Snapmaker's firmware
+    reports it and leaves `print_stats.message` empty, so without it a filament
+    runout arrives as a bare "paused" with no reason attached.
+    """
+    try:
+        query = await coordinator.async_fetch_data(
+            METHODS.PRINTER_OBJECTS_QUERY,
+            {OBJ: {"print_stats": ["exception"]}},
+        )
+    except UpdateFailed:
+        _LOGGER.debug(
+            "`print_stats.exception` query failed, don't setup Print Exception sensor"
+        )
+        return
+
+    print_stats = (query.get("status") or {}).get("print_stats") or {}
+
+    # Klipper leaves out a field it does not know, and the object is empty while
+    # nothing is wrong, so the key's presence decides this, not its value.
+    if "exception" not in print_stats:
+        _LOGGER.debug(
+            "`print_stats.exception` is not reported, don't setup Print Exception sensor"
+        )
+        return
+
+    sensors = [
+        MoonrakerSensorDescription(
+            key="print_exception",
+            name="Current Print Exception",
+            value_fn=_print_exception_message,
+            extra_state_fn=_print_exception_attributes,
+            subscriptions=[("print_stats", "exception")],
+            icon="mdi:printer-alert",
+        )
     ]
 
-    coordinator.load_sensor_data(sensors + gate_sensors)
-    await coordinator.async_refresh()
-    async_add_entities(
-        [MoonrakerSensor(coordinator, entry, desc) for desc in sensors]
-        + [MoonrakerAttributesSensor(coordinator, entry, desc) for desc in gate_sensors]
-    )
+    coordinator.load_sensor_data(sensors)
+    await coordinator.async_refresh_new_data()
+    async_add_entities([MoonrakerSensor(coordinator, entry, desc) for desc in sensors])
 
 
 async def _machine_update_updater(coordinator):
@@ -1158,6 +1322,10 @@ async def async_setup_machine_update_sensors(coordinator, entry, async_add_entit
     """Test update available."""
     machine_status = await coordinator.async_fetch_data(METHODS.MACHINE_UPDATE_STATUS)
     if machine_status.get("error"):
+        _LOGGER.debug(
+            "Moonraker reported an error, skipping machine update sensors: %s",
+            machine_status["error"],
+        )
         return
     coordinator.add_data_updater(_machine_update_updater)
     sensors = []
@@ -1202,7 +1370,7 @@ async def async_setup_machine_update_sensors(coordinator, entry, async_add_entit
             )
     if len(sensors) > 0:
         coordinator.load_sensor_data(sensors)
-        await coordinator.async_refresh()
+        await coordinator.async_refresh_new_data()
         async_add_entities(
             [MoonrakerSensor(coordinator, entry, desc) for desc in sensors]
         )
@@ -1228,6 +1396,7 @@ class MoonrakerSensor(BaseMoonrakerEntity, SensorEntity):
             self._attr_available = False
         self._attr_icon = description.icon
         self._attr_native_unit_of_measurement = description.unit
+        self._attr_extra_state_attributes = description.extra_state_fn(self)
 
     @property
     def available(self) -> bool:
@@ -1237,6 +1406,7 @@ class MoonrakerSensor(BaseMoonrakerEntity, SensorEntity):
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
+        self._attr_extra_state_attributes = self.entity_description.extra_state_fn(self)
         try:
             self._attr_native_value = self.entity_description.value_fn(self)
         except (KeyError, IndexError, TypeError):
@@ -1253,35 +1423,12 @@ class MoonrakerSensor(BaseMoonrakerEntity, SensorEntity):
             return "" if isinstance(value, str) else 0.0
         return value
 
-
-class MoonrakerAttributesSensor(MoonrakerSensor):
-    """Sensor that also exposes the attributes from extra_state_fn."""
-
-    def __init__(self, coordinator, entry, description):
-        """Init."""
-        super().__init__(coordinator, entry, description)
-        self._attr_extra_state_attributes = self.entity_description.extra_state_fn(self)
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        self._attr_extra_state_attributes = self.entity_description.extra_state_fn(self)
-        super()._handle_coordinator_update()
-
-
-class U1ExtruderFilamentSensor(MoonrakerSensor):
-    """U1 Extruder Filament Sensor with extra attributes for filament details."""
-
-    def __init__(self, coordinator, entry, description):
-        """Init."""
-        super().__init__(coordinator, entry, description)
-        self._attr_extra_state_attributes = self.entity_description.extra_state_fn(self)
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        self._attr_extra_state_attributes = self.entity_description.extra_state_fn(self)
-        super()._handle_coordinator_update()
+    def empty_result_when_standby(self, value=""):
+        """Return empty string when no job is loaded."""
+        state = self.coordinator.data["status"]["print_stats"]["state"]
+        if state == PRINTSTATES.STANDBY.value:
+            return "" if isinstance(value, str) else 0.0
+        return value
 
 
 def calculate_print_speed(data):
@@ -1367,6 +1514,22 @@ def _as_float(value) -> float | None:
         return None
 
 
+def _is_multi_plate_secondary(virtual_sdcard: dict, print_stats: dict) -> bool:
+    """Return True when printing a plate other than plate 1 of a multi-plate file.
+
+    Neither field is part of standard Klipper; vendor firmware such as Qidi's
+    (seen on the Q2) reports the active plate, counted from 1, in one or both.
+    """
+    for plate_index in (
+        virtual_sdcard.get("plate_index"),
+        print_stats.get("plateindex"),
+    ):
+        plate_num = _as_int(plate_index)
+        if plate_num is not None and plate_num > 1:
+            return True
+    return False
+
+
 def calculate_print_progress(data) -> float:
     """Calculate print progress using file-relative progress when available."""
     if not isinstance(data, dict):
@@ -1389,11 +1552,18 @@ def calculate_print_progress(data) -> float:
     gcode_end_byte = data.get("gcode_end_byte")
     filename = print_stats.get("filename")
 
-    if filename:
+    if filename and not _is_multi_plate_secondary(virtual_sdcard, print_stats):
         start = _as_int(gcode_start_byte)
         end = _as_int(gcode_end_byte)
         position = _as_int(file_position)
-        if start is not None and end is not None and position is not None:
+        # Offsets past the end of the file being read cannot belong to it.
+        file_size = _as_int(virtual_sdcard.get("file_size"))
+        if (
+            start is not None
+            and end is not None
+            and position is not None
+            and (file_size is None or file_size <= 0 or end <= file_size)
+        ):
             if end > start and end > 0:
                 if position <= start:
                     return 0.0
@@ -1449,7 +1619,10 @@ def calculate_pct_job(data) -> float:
         time_pct = progress
         divider += 1
 
-    if expected_filament != 0:
+    # Leave the filament estimate out once the filament used reaches the
+    # slicer's total (e.g. after a purge in the printer's start macro): it no
+    # longer says how much of the print is left.
+    if expected_filament != 0 and filament_used < expected_filament:
         filament_pct = 1.0 * filament_used / expected_filament
         divider += 1
 
@@ -1459,20 +1632,39 @@ def calculate_pct_job(data) -> float:
     return (time_pct + filament_pct) / divider
 
 
+def calculate_projected_total(data) -> float | None:
+    """Projected total print duration in seconds, or None when unknown.
+
+    With no progress and no filament estimate to go on (for example when the
+    start macro's purge has used up the slicer's total before the first
+    progress report), there is nothing to project from.
+    """
+    percent_job = calculate_pct_job(data)
+    if percent_job <= 0:
+        return None
+    return data["status"]["print_stats"]["print_duration"] / percent_job
+
+
+def calculate_time_left(data) -> float | None:
+    """Print time left in seconds, or None when unknown."""
+    projected_total = calculate_projected_total(data)
+    if projected_total is None:
+        return None
+    return projected_total - data["status"]["print_stats"]["print_duration"]
+
+
+def _seconds_to_hours(seconds: float | None) -> float | None:
+    return None if seconds is None else seconds / 3600
+
+
 def calculate_eta(data):
     """Calculate ETA of current print."""
-    percent_job = calculate_pct_job(data)
-    if (
-        data["status"]["print_stats"]["state"] != PRINTSTATES.PRINTING.value
-        or data["status"]["print_stats"]["print_duration"] <= 0
-        or percent_job <= 0
-        or percent_job >= 1
-    ):
+    if data["status"]["print_stats"]["state"] != PRINTSTATES.PRINTING.value:
         return None
 
-    time_left = (data["status"]["print_stats"]["print_duration"] / percent_job) - data[
-        "status"
-    ]["print_stats"]["print_duration"]
+    time_left = calculate_time_left(data)
+    if time_left is None or time_left <= 0:
+        return None
 
     eta = datetime.now(timezone.utc) + timedelta(seconds=time_left)
     # Round to nearest minute by adding 30s bias before truncating seconds
@@ -1583,10 +1775,31 @@ def convert_time(time_s):
 
 def calculate_memory_used(data):
     """Calculate memory used."""
-
-    if "system_info" not in data or data["status"]["system_stats"]["memavail"] is None:
+    cpu_info = (data.get("system_info") or {}).get("cpu_info") or {}
+    system_stats = (data.get("status") or {}).get("system_stats") or {}
+    total_memory = cpu_info.get("total_memory")
+    memavail = system_stats.get("memavail")
+    if not total_memory or memavail is None:
         return None
 
-    total_memory = data["system_info"]["cpu_info"]["total_memory"]
-    memory_used = total_memory - data["status"]["system_stats"]["memavail"]
-    return memory_used / total_memory * 100
+    return (total_memory - memavail) / total_memory * 100
+
+
+class QueueSensor(MoonrakerSensor):
+    """Number of queued jobs, with the queued files as an attribute."""
+
+    # Changes with every queued job; history has the count already.
+    _unrecorded_attributes = frozenset({"jobs"})
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Return the queued files, in the order they will print."""
+        queue = self.coordinator.data.get("queue")
+        jobs = queue.get("queued_jobs") if isinstance(queue, dict) else None
+        return {
+            "jobs": [
+                job["filename"]
+                for job in (jobs if isinstance(jobs, list) else ())
+                if isinstance(job, dict) and isinstance(job.get("filename"), str)
+            ]
+        }

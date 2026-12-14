@@ -1,34 +1,42 @@
 """Test moonraker setup process."""
 
+import asyncio
 import logging
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
+from aiohttp import ClientConnectionResetError, ServerTimeoutError
 import pytest
 from custom_components.moonraker.const import PRINTSTATES
 
+import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.moonraker import (
     MoonrakerDataUpdateCoordinator,
     _async_is_tcp_reachable,
     _build_thumbnail_path,
+    _merge_query,
     _moonraker_error_message,
     _normalize_gcode_path,
     _normalize_moonraker_port,
+    _query_difference,
     _strip_gcode_root,
     async_reload_entry,
     async_setup_entry,
     async_unload_entry,
 )
 from custom_components.moonraker.const import (
+    CONF_OPTION_POLLING_RATE,
     CONF_OPTION_QUIET_UNREACHABLE,
     CONF_PORT,
     DEFAULT_PORT,
@@ -91,6 +99,20 @@ def test_normalize_gcode_path_with_absolute_path():
     )
     assert filename == "subdir/file.gcode"
     assert root == "gcodes"
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["../secret.gcode", "gcodes/../x.gcode", "a/./b.gcode", "a//b.gcode", "dir/"],
+)
+def test_normalize_gcode_path_rejects_unsafe_segments(filename):
+    """Reject paths with '.', '..' or empty segments."""
+    assert _normalize_gcode_path(filename)[0] == ""
+
+
+def test_normalize_gcode_path_double_slash_after_root():
+    """A slash doubled after the gcodes root is not an empty segment."""
+    assert _normalize_gcode_path("gcodes//x.gcode") == ("x.gcode", "gcodes")
 
 
 def test_strip_gcode_root_prefix():
@@ -1103,6 +1125,308 @@ async def test_entity_reports_rejected_command(hass, domain, service, entity_id,
     assert await async_unload_entry(hass, config_entry)
 
 
+async def _setup_gcode_printer(hass):
+    """Set up a printer and return its config entry and device id."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="no_wait")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    device = dr.async_entries_for_config_entry(
+        dr.async_get(hass), config_entry.entry_id
+    )[0]
+    return config_entry, device.id
+
+
+async def _call_send_gcode(hass, device_id, **data):
+    await hass.services.async_call(
+        DOMAIN,
+        "send_gcode",
+        {"device_id": device_id, "gcode": "LONG_MACRO", **data},
+        blocking=True,
+    )
+
+
+async def test_send_gcode_reports_timeout(hass):
+    """A timed out script fails, saying the printer may still be running it."""
+    config_entry, device_id = await _setup_gcode_printer(hass)
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            new_callable=AsyncMock,
+            side_effect=TimeoutError,
+        ),
+        pytest.raises(HomeAssistantError, match="may still be running the command"),
+    ):
+        await _call_send_gcode(hass, device_id)
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "log_level", "logged"),
+    [
+        ({"result": "ok"}, None, None),
+        (
+            {"error": {"code": 400, "message": "Macro failed"}},
+            "ERROR",
+            "G-code failed on mainsail: Macro failed",
+        ),
+        (Exception("connection lost"), "ERROR", "the connection was lost"),
+        (TimeoutError(), "DEBUG", "may still be running the command"),
+    ],
+)
+async def test_send_gcode_no_wait_returns_while_running(
+    hass, caplog, outcome, log_level, logged
+):
+    """With wait off, the action returns and later outcomes go to the log."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.moonraker")
+    config_entry, device_id = await _setup_gcode_printer(hass)
+    finish = asyncio.Event()
+
+    async def _long_command(*_args, **_kwargs):
+        await finish.wait()
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    with (
+        patch("custom_components.moonraker.GCODE_REJECT_WINDOW", 0.01),
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            new_callable=AsyncMock,
+            side_effect=_long_command,
+        ) as mock_call,
+    ):
+        await _call_send_gcode(hass, device_id, wait=False)
+        assert not finish.is_set()
+        mock_call.assert_awaited_once_with(
+            METHODS.PRINTER_GCODE_SCRIPT.value, script="LONG_MACRO"
+        )
+        finish.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    records = [
+        r
+        for r in caplog.records
+        if r.getMessage().startswith(("G-code failed", "Stopped waiting"))
+    ]
+    if log_level is None:
+        assert not records
+    else:
+        assert any(
+            r.levelname == log_level and logged in r.getMessage() for r in records
+        )
+        assert log_level == "ERROR" or not any(r.levelname == "ERROR" for r in records)
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize(
+    ("result", "error"),
+    [
+        (None, None),
+        (
+            {"error": {"code": 400, "message": "Must home"}},
+            "G-code failed on mainsail: Must home",
+        ),
+    ],
+)
+async def test_send_gcode_no_wait_reports_immediate_result(hass, result, error):
+    """With wait off, an immediate rejection still fails the action."""
+    config_entry, device_id = await _setup_gcode_printer(hass)
+
+    with patch(
+        "moonraker_api.MoonrakerClient.call_method",
+        new_callable=AsyncMock,
+        return_value=result,
+    ):
+        if error is None:
+            await _call_send_gcode(hass, device_id, wait=False)
+        else:
+            with pytest.raises(HomeAssistantError) as err:
+                await _call_send_gcode(hass, device_id, wait=False)
+            assert str(err.value) == error
+
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_send_gcode_no_wait_cancelled_on_unload(hass, caplog):
+    """Unloading the entry cancels a script left running, without logging an error."""
+    config_entry, device_id = await _setup_gcode_printer(hass)
+    cancelled = asyncio.Event()
+
+    async def _never_finishes(*_args, **_kwargs):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with (
+        patch("custom_components.moonraker.GCODE_REJECT_WINDOW", 0.01),
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            new_callable=AsyncMock,
+            side_effect=_never_finishes,
+        ),
+    ):
+        await _call_send_gcode(hass, device_id, wait=False)
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert cancelled.is_set()
+    assert "G-code failed" not in caplog.text
+
+
+async def test_send_gcode_no_wait_action_cancelled_still_logs(hass, caplog):
+    """Cancelling the action leaves the script running, and its error is logged."""
+    config_entry, device_id = await _setup_gcode_printer(hass)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def _long_command(*_args, **_kwargs):
+        started.set()
+        await finish.wait()
+        return {"error": {"code": 400, "message": "Macro failed"}}
+
+    with patch(
+        "moonraker_api.MoonrakerClient.call_method",
+        new_callable=AsyncMock,
+        side_effect=_long_command,
+    ):
+        action = asyncio.create_task(_call_send_gcode(hass, device_id, wait=False))
+        await started.wait()
+        action.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await action
+        assert "G-code failed" not in caplog.text
+
+        finish.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert "G-code failed on mainsail: Macro failed" in caplog.text
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize(
+    ("wait", "max_running"),
+    [(True, 1), (False, 2)],
+)
+async def test_send_gcode_several_printers_order(hass, wait, max_running):
+    """With wait off printers get the script together, with it on one at a time."""
+    entries = [
+        MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id=f"printer_{i}")
+        for i in (1, 2)
+    ]
+    for entry in entries:
+        entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    running = 0
+    most_running = 0
+
+    async def _command(*_args, **_kwargs):
+        nonlocal running, most_running
+        running += 1
+        most_running = max(most_running, running)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        running -= 1
+        return {"result": "ok"}
+
+    with patch(
+        "moonraker_api.MoonrakerClient.call_method",
+        new_callable=AsyncMock,
+        side_effect=_command,
+    ) as mock_call:
+        await hass.services.async_call(
+            DOMAIN,
+            "send_gcode",
+            {
+                "device_id": [entry.entry_id for entry in entries],
+                "gcode": "G28",
+                "wait": wait,
+            },
+            blocking=True,
+        )
+
+    assert mock_call.await_count == 2
+    assert most_running == max_running
+    for entry in entries:
+        assert await async_unload_entry(hass, entry)
+
+
+async def test_send_gcode_no_wait_names_failed_printers(hass):
+    """With wait off, every printer that rejects the script is named, in order."""
+    entries = [
+        MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id=f"printer_{i}")
+        for i in (1, 2)
+    ]
+    for entry in entries:
+        entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            new_callable=AsyncMock,
+            side_effect=[
+                {"error": {"code": 400, "message": "First"}},
+                {"error": {"code": 400, "message": "Second"}},
+            ],
+        ),
+        pytest.raises(HomeAssistantError) as err,
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            "send_gcode",
+            {
+                "device_id": [entry.entry_id for entry in entries],
+                "gcode": "G28",
+                "wait": False,
+            },
+            blocking=True,
+        )
+
+    assert str(err.value) == "G-code failed on mainsail: First; mainsail: Second"
+    for entry in entries:
+        assert await async_unload_entry(hass, entry)
+
+
+async def test_send_gcode_wait_as_text(hass):
+    """Text such as "false" counts as off, and an invalid value sends nothing."""
+    config_entry, device_id = await _setup_gcode_printer(hass)
+    finish = asyncio.Event()
+
+    async def _long_command(*_args, **_kwargs):
+        await finish.wait()
+        return {"result": "ok"}
+
+    with (
+        patch("custom_components.moonraker.GCODE_REJECT_WINDOW", 0.01),
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            new_callable=AsyncMock,
+            side_effect=_long_command,
+        ) as mock_call,
+    ):
+        with pytest.raises(vol.Invalid):
+            await _call_send_gcode(hass, device_id, wait="sometimes")
+        mock_call.assert_not_awaited()
+
+        await _call_send_gcode(hass, device_id, wait="false")
+        assert not finish.is_set()
+        mock_call.assert_awaited_once()
+
+        finish.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert await async_unload_entry(hass, config_entry)
+
+
 async def test_send_gcode_empty_payload_skips_send(hass):
     """Ensure empty payloads do not call Moonraker."""
 
@@ -1190,6 +1514,8 @@ async def test_send_gcode_identifier_fallback(hass):
     identifier_device = SimpleNamespace(
         config_entry_id=None,
         identifiers={(DOMAIN, config_entry.entry_id)},
+        name="mainsail",
+        name_by_user=None,
     )
 
     def async_get_override(device_id):
@@ -1236,6 +1562,8 @@ async def test_send_gcode_legacy_config_entries(hass):
     legacy_device = SimpleNamespace(
         config_entries={config_entry.entry_id},
         identifiers=set(),
+        name="mainsail",
+        name_by_user=None,
     )
 
     def async_get_override(device_id):
@@ -1386,7 +1714,7 @@ async def test_send_gcode_unknown_device_is_ignored(hass):
 async def test_polling_interval_changes_on_print_state(hass, get_data):
     """Test polling interval changes based on print state transitions."""
     from custom_components.moonraker.const import DOMAIN
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
     from .const import MOCK_CONFIG
 
     # Set initial state to standby
@@ -1430,7 +1758,7 @@ async def test_polling_interval_changes_on_print_state(hass, get_data):
 async def test_polling_interval_no_change_on_same_state(hass, get_data):
     """Test polling interval does not change or reschedule if state is unchanged."""
     from custom_components.moonraker.const import DOMAIN
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
     from .const import MOCK_CONFIG
 
     get_data["status"]["print_stats"]["state"] = PRINTSTATES.STANDBY.value
@@ -1468,3 +1796,750 @@ async def test_setup_while_klippy_not_ready(hass):
     assert hass.states.get("sensor.1_2_3_4_printer_state").state == "unavailable"
     for sensor in ("print_speed", "progress", "current_layer", "object_height"):
         assert hass.states.get(f"sensor.1_2_3_4_{sensor}").state == "unavailable"
+
+
+async def _setup_polling_entry(hass, entry_id, options=None):
+    """Set up an entry with the given options and return its coordinator."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, data=MOCK_CONFIG, options=options or {}, entry_id=entry_id
+    )
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    return hass.data[DOMAIN][config_entry.entry_id]
+
+
+async def test_polling_rate_option_survives_first_refresh(hass, get_data):
+    """The configured rate is used when idle, also after the first refresh."""
+    get_data["status"]["print_stats"]["state"] = PRINTSTATES.STANDBY.value
+    coordinator = await _setup_polling_entry(
+        hass, "test_rate", {CONF_OPTION_POLLING_RATE: 10}
+    )
+
+    assert coordinator.update_interval == timedelta(seconds=10)
+
+    with patch.object(coordinator, "_schedule_refresh"):
+        get_data["status"]["print_stats"]["state"] = PRINTSTATES.PRINTING.value
+        await coordinator._async_update_data()
+        assert coordinator.update_interval == timedelta(seconds=2)
+
+        get_data["status"]["print_stats"]["state"] = PRINTSTATES.COMPLETE.value
+        await coordinator._async_update_data()
+        assert coordinator.update_interval == timedelta(seconds=10)
+
+
+async def test_polling_rate_faster_than_print_rate_is_kept(hass, get_data):
+    """A configured rate faster than 2 s is not slowed down while printing."""
+    get_data["status"]["print_stats"]["state"] = PRINTSTATES.STANDBY.value
+    coordinator = await _setup_polling_entry(
+        hass, "test_fast", {CONF_OPTION_POLLING_RATE: 1}
+    )
+
+    with patch.object(coordinator, "_schedule_refresh"):
+        get_data["status"]["print_stats"]["state"] = PRINTSTATES.PRINTING.value
+        await coordinator._async_update_data()
+
+    assert coordinator.update_interval == timedelta(seconds=1)
+
+
+async def test_polling_rate_is_per_entry(hass, get_data):
+    """Each printer keeps its own configured rate."""
+    get_data["status"]["print_stats"]["state"] = PRINTSTATES.STANDBY.value
+    first = await _setup_polling_entry(
+        hass, "test_first", {CONF_OPTION_POLLING_RATE: 15}
+    )
+    second = await _setup_polling_entry(
+        hass, "test_second", {CONF_OPTION_POLLING_RATE: 45}
+    )
+
+    assert first.update_interval == timedelta(seconds=15)
+    assert second.update_interval == timedelta(seconds=45)
+
+
+@pytest.mark.parametrize("rate", [0, -5, "fast", None])
+async def test_invalid_polling_rate_uses_default(hass, get_data, rate):
+    """An unusable saved rate falls back to 30 seconds."""
+    get_data["status"]["print_stats"]["state"] = PRINTSTATES.STANDBY.value
+    coordinator = await _setup_polling_entry(
+        hass, "test_invalid", {CONF_OPTION_POLLING_RATE: rate}
+    )
+
+    assert coordinator.update_interval == timedelta(seconds=30)
+
+
+async def test_failed_first_refresh_stops_client(hass):
+    """A setup that fails its first refresh closes the websocket."""
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            side_effect=load_data,
+        ),
+        patch(
+            "custom_components.moonraker.MoonrakerApiClient.stop",
+            new_callable=AsyncMock,
+        ) as mock_stop,
+    ):
+        config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+        config_entry.add_to_hass(hass)
+
+        with pytest.raises(ConfigEntryNotReady):
+            await async_setup_entry(hass, config_entry)
+
+    mock_stop.assert_awaited_once()
+
+
+async def test_unload_stops_client(hass):
+    """Unloading an entry closes its websocket."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+
+    with patch(
+        "custom_components.moonraker.MoonrakerApiClient.stop",
+        new_callable=AsyncMock,
+    ) as mock_stop:
+        assert await async_unload_entry(hass, config_entry)
+
+    mock_stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("send", [False, True])
+async def test_reconnect_failure_raises_update_failed(hass, send):
+    """A failed reconnect is reported as a failed update, not a crash."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.is_connected",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+        patch(
+            "custom_components.moonraker.MoonrakerApiClient.start",
+            side_effect=ConnectionError("refused"),
+        ),
+        pytest.raises(UpdateFailed, match="could not reconnect"),
+    ):
+        if send:
+            await coordinator.async_send_data(METHODS.PRINTER_EMERGENCY_STOP)
+        else:
+            await coordinator.async_fetch_data(METHODS.PRINTER_INFO)
+
+    # Moonraker still answers, so a setup running now would be retried.
+    assert coordinator.lost_requests == 1
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_runs_a_single_full_update(hass, get_default_api_response):
+    """Platform setup fetches only new data instead of full updates."""
+    calls = []
+
+    async def call_method(method, **kwargs):
+        calls.append((method, kwargs))
+        return get_default_api_response
+
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=call_method):
+        config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+        config_entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    methods = [method for method, _ in calls]
+    # Once while connecting, once by the first (and only) full update.
+    assert methods.count("printer.info") == 2
+    assert methods.count("printer.objects.list") == 1
+    config_queries = [
+        kwargs
+        for method, kwargs in calls
+        if method == "printer.objects.query"
+        and kwargs.get("objects") == {"configfile": ["settings"]}
+    ]
+    assert len(config_queries) == 1
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize(
+    ("query", "fetched", "missing"),
+    [
+        ({"a": None}, {}, {"a": None}),
+        ({"a": ["x"]}, {}, {"a": ["x"]}),
+        ({"a": ["x"]}, {"a": None}, {}),
+        ({"a": None}, {"a": ["x"]}, {"a": None}),
+        ({"a": ["x", "y"]}, {"a": ["x"]}, {"a": ["y"]}),
+        ({"a": ["x"]}, {"a": ["x"]}, {}),
+    ],
+)
+def test_query_difference(query, fetched, missing):
+    """Only objects and fields not fetched yet are returned."""
+    assert _query_difference(query, fetched) == missing
+
+
+@pytest.mark.parametrize(
+    ("fetched", "query", "merged"),
+    [
+        ({}, {"a": None}, {"a": None}),
+        ({"a": ["x"]}, {"a": None}, {"a": None}),
+        ({"a": None}, {"a": ["x"]}, {"a": None}),
+        ({"a": ["x"]}, {"a": ["x", "y"]}, {"a": ["x", "y"]}),
+        ({}, {"a": ["x"]}, {"a": ["x"]}),
+    ],
+)
+def test_merge_query(fetched, query, merged):
+    """Fetched queries are recorded without duplicates."""
+    _merge_query(fetched, query)
+    assert fetched == merged
+
+
+async def _setup_coordinator(hass):
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    return config_entry, hass.data[DOMAIN][config_entry.entry_id]
+
+
+async def test_refresh_new_data_merges_new_fields(hass):
+    """New fields are merged into existing status objects."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    coordinator.data["status"]["extruder"] = {"temperature": 200.0}
+    coordinator.add_query_objects("extruder", "pressure_advance")
+    coordinator.add_query_objects("new_object", None)
+
+    with patch.object(
+        coordinator,
+        "_async_fetch_data",
+        AsyncMock(
+            return_value={
+                "status": {
+                    "extruder": {"pressure_advance": 0.04},
+                    "new_object": {"value": 1},
+                }
+            }
+        ),
+    ) as fetch:
+        await coordinator.async_refresh_new_data()
+        await coordinator.async_refresh_new_data()
+
+    fetch.assert_awaited_once_with(
+        METHODS.PRINTER_OBJECTS_QUERY,
+        {"objects": {"extruder": ["pressure_advance"], "new_object": None}},
+    )
+    assert coordinator.data["status"]["extruder"] == {
+        "temperature": 200.0,
+        "pressure_advance": 0.04,
+    }
+    assert coordinator.data["status"]["new_object"] == {"value": 1}
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_refresh_new_data_runs_new_updaters_once(hass):
+    """An updater added during setup runs once, before its entities are added."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    updater = AsyncMock(return_value={"extra": {"value": 1}})
+    coordinator.add_data_updater(updater)
+
+    await coordinator.async_refresh_new_data()
+    await coordinator.async_refresh_new_data()
+
+    updater.assert_awaited_once_with(coordinator)
+    assert coordinator.data["extra"] == {"value": 1}
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_refresh_new_data_failure_retries_later(hass):
+    """A failed fetch keeps the data and is retried on the next call."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    data = coordinator.data
+    coordinator.add_query_objects("new_object", None)
+
+    with patch.object(
+        coordinator, "_async_fetch_data", AsyncMock(side_effect=UpdateFailed("down"))
+    ) as fetch:
+        await coordinator.async_refresh_new_data()
+        await coordinator.async_refresh_new_data()
+
+    assert fetch.await_count == 2
+    assert coordinator.data is data
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_refresh_new_data_without_data_runs_full_refresh(hass):
+    """Without data yet, a full refresh is run instead."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    coordinator.data = None
+
+    with patch.object(coordinator, "async_refresh", AsyncMock()) as refresh:
+        await coordinator.async_refresh_new_data()
+
+    refresh.assert_awaited_once()
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_cache_cleared_after_setup(hass):
+    """The setup caches are filled during platform setup and freed after it."""
+    cached = []
+    clear_setup_cache = MoonrakerDataUpdateCoordinator.clear_setup_cache
+
+    def record_and_clear(coordinator):
+        cached.append((coordinator._printer_objects_list, coordinator._config_settings))
+        clear_setup_cache(coordinator)
+
+    with patch.object(
+        MoonrakerDataUpdateCoordinator,
+        "clear_setup_cache",
+        autospec=True,
+        side_effect=record_and_clear,
+    ):
+        config_entry, coordinator = await _setup_coordinator(hass)
+
+    assert len(cached) == 1
+    objects_list, settings = cached[0]
+    assert objects_list["objects"]
+    assert settings["status"]["configfile"]["settings"]
+    assert coordinator._printer_objects_list is None
+    assert coordinator._config_settings is None
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_setup_cache_cleared_when_platform_setup_fails(hass):
+    """The setup caches are freed even if forwarding the platforms raises."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+
+    with (
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(side_effect=RuntimeError("platform failed")),
+        ),
+        patch.object(
+            MoonrakerDataUpdateCoordinator, "clear_setup_cache", autospec=True
+        ) as clear,
+    ):
+        assert not await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    clear.assert_called_once()
+
+
+_OBJECTS = {"objects": ["fan"]}
+_SETTINGS = {"status": {"configfile": {"settings": {"fan": {}}}}}
+
+
+@pytest.mark.parametrize(
+    ("getter", "method", "bad", "good"),
+    [
+        (
+            "async_get_printer_objects_list",
+            METHODS.PRINTER_OBJECTS_LIST,
+            {"error": "not ready"},
+            _OBJECTS,
+        ),
+        (
+            "async_get_printer_objects_list",
+            METHODS.PRINTER_OBJECTS_LIST,
+            {"objects": []},
+            _OBJECTS,
+        ),
+        (
+            "async_get_config_settings",
+            METHODS.PRINTER_OBJECTS_QUERY,
+            {"error": "not ready"},
+            _SETTINGS,
+        ),
+        (
+            "async_get_config_settings",
+            METHODS.PRINTER_OBJECTS_QUERY,
+            {"status": {"configfile": {}}},
+            _SETTINGS,
+        ),
+    ],
+)
+async def test_setup_cache_skips_unusable_results(hass, getter, method, bad, good):
+    """An error or incomplete result is returned but not cached."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    coordinator._printer_objects_list = None
+    coordinator._config_settings = None
+
+    with patch.object(
+        coordinator, "async_fetch_data", AsyncMock(side_effect=[bad, good])
+    ) as fetch:
+        assert await getattr(coordinator, getter)() == bad
+        assert await getattr(coordinator, getter)() == good
+        assert await getattr(coordinator, getter)() == good
+
+    assert fetch.await_count == 2
+    assert fetch.await_args_list[0].args[0] == method
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_full_update_with_failed_query_is_not_recorded(hass):
+    """When the full update's object query fails, setup fetches the objects."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    assert coordinator._fetched_query
+    fetch = coordinator._async_fetch_data
+    queries = []
+
+    async def failing_query(query_path, query_object, quiet=False):
+        if query_path is METHODS.PRINTER_OBJECTS_QUERY:
+            queries.append(query_object)
+            return {"error": {"code": 503, "message": "Klippy Host not connected"}}
+        return await fetch(query_path, query_object, quiet=quiet)
+
+    with patch.object(coordinator, "_async_fetch_data", side_effect=failing_query):
+        await coordinator._async_update_data()
+
+    assert coordinator.query_obj in queries
+    assert coordinator._fetched_query == {}
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_refresh_new_data_keeps_updaters_when_query_fails(hass):
+    """Updaters that succeeded aren't run again when the object query fails."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    updater = AsyncMock(return_value={"extra": {"value": 1}})
+    coordinator.add_data_updater(updater)
+    coordinator.add_query_objects("new_object", None)
+
+    with patch.object(
+        coordinator,
+        "_async_fetch_data",
+        AsyncMock(
+            side_effect=[
+                {"error": "not ready"},
+                {"status": {"new_object": {"value": 2}}},
+            ]
+        ),
+    ) as fetch:
+        await coordinator.async_refresh_new_data()
+        assert coordinator.data["extra"] == {"value": 1}
+        assert "new_object" not in coordinator.data["status"]
+        await coordinator.async_refresh_new_data()
+
+    updater.assert_awaited_once_with(coordinator)
+    assert fetch.await_count == 2
+    assert coordinator.data["status"]["new_object"] == {"value": 2}
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize("send", [False, True])
+async def test_stopped_client_is_not_restarted(hass, send):
+    """A refresh still running after unload stopped the client doesn't reconnect."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+    coordinator.moonraker.stopped = True
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.is_connected",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+        patch(
+            "custom_components.moonraker.MoonrakerApiClient.start",
+            new_callable=AsyncMock,
+        ) as start,
+        pytest.raises(UpdateFailed, match="client is stopped"),
+    ):
+        if send:
+            await coordinator.async_send_data(METHODS.PRINTER_EMERGENCY_STOP)
+        else:
+            await coordinator.async_fetch_data(METHODS.PRINTER_INFO)
+
+    start.assert_not_awaited()
+    coordinator.moonraker.stopped = False
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+async def test_reconnect_failure_when_host_went_offline(hass, quiet):
+    """A reconnect that fails because the printer went offline counts as unreachable."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=MOCK_CONFIG,
+        options={CONF_OPTION_QUIET_UNREACHABLE: quiet},
+        entry_id="test",
+    )
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.is_connected",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+        patch(
+            "custom_components.moonraker._async_is_tcp_reachable",
+            new_callable=AsyncMock,
+            side_effect=[True, False],
+        ),
+        patch(
+            "custom_components.moonraker.MoonrakerApiClient.start",
+            side_effect=ConnectionError("refused"),
+        ),
+        pytest.raises(UpdateFailed, match="is unreachable") as err,
+    ):
+        await coordinator.async_fetch_data(METHODS.PRINTER_INFO)
+
+    assert (type(err.value) is UpdateFailed) is (not quiet)
+    assert coordinator.lost_requests == 0
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_refresh_new_data_error_response_retries_later(hass):
+    """A Moonraker error response isn't recorded as fetched."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    data = coordinator.data
+    coordinator.add_query_objects("new_object", None)
+
+    with patch.object(
+        coordinator,
+        "_async_fetch_data",
+        AsyncMock(return_value={"error": {"code": 503, "message": "not ready"}}),
+    ) as fetch:
+        await coordinator.async_refresh_new_data()
+        await coordinator.async_refresh_new_data()
+
+    assert fetch.await_count == 2
+    assert coordinator.data is data
+    assert await async_unload_entry(hass, config_entry)
+
+
+async def test_full_update_waits_for_new_data_merge(hass):
+    """A full update doesn't run while new data is being merged."""
+    config_entry, coordinator = await _setup_coordinator(hass)
+    order = []
+    release = asyncio.Event()
+
+    async def slow_fetch(*args, **kwargs):
+        order.append("new data started")
+        await release.wait()
+        order.append("new data done")
+        return {"status": {"new_object": {"value": 1}}}
+
+    async def full_fetch():
+        order.append("full update")
+        return {"status": {}}
+
+    coordinator.add_query_objects("new_object", None)
+    with (
+        patch.object(coordinator, "_async_fetch_data", side_effect=slow_fetch),
+        patch.object(coordinator, "_async_fetch_all_data", side_effect=full_fetch),
+    ):
+        merge = hass.async_create_task(coordinator.async_refresh_new_data())
+        await asyncio.sleep(0)
+        update = hass.async_create_task(coordinator._async_update_data())
+        await asyncio.sleep(0)
+        release.set()
+        await merge
+        await update
+
+    assert order == ["new data started", "new data done", "full update"]
+    assert await async_unload_entry(hass, config_entry)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncio.CancelledError,
+        ClientConnectionResetError("Cannot write to closing transport"),
+    ],
+)
+async def test_setup_retries_when_connection_drops_during_platform_setup(
+    hass, get_default_api_response, caplog, error
+):
+    """A request lost to a websocket drop during platform setup retries the entry."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+
+    async def _drop_history(method, **_kwargs):
+        if method == METHODS.SERVER_HISTORY_TOTALS.value:
+            raise error
+        return get_default_api_response
+
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=_drop_history):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert config_entry.entry_id not in hass.data[DOMAIN]
+    assert hass.states.get("sensor.mainsail_printer_state").state == "unavailable"
+    assert "lost during platform setup" in caplog.text
+
+
+async def test_fetch_data_turns_lost_request_into_update_failed(hass):
+    """A request cancelled by a websocket drop fails the update and is counted."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(UpdateFailed, match="connection to moonraker lost"),
+    ):
+        await coordinator.async_fetch_data(METHODS.PRINTER_INFO)
+    assert coordinator.lost_requests == 1
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            side_effect=asyncio.CancelledError,
+        ),
+        pytest.raises(UpdateFailed, match="connection to moonraker lost"),
+    ):
+        await coordinator.async_send_data(METHODS.PRINTER_EMERGENCY_STOP)
+    assert coordinator.lost_requests == 2
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize("send", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientConnectionResetError("Cannot write to closing transport"),
+        ConnectionResetError,
+    ],
+)
+async def test_connection_error_is_a_lost_request(hass, send, error):
+    """A request sent while the websocket closes fails and is counted."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    call = coordinator.async_send_data if send else coordinator.async_fetch_data
+    with (
+        patch("moonraker_api.MoonrakerClient.call_method", side_effect=error),
+        pytest.raises(UpdateFailed, match="connection to moonraker lost"),
+    ):
+        await call(METHODS.PRINTER_INFO)
+    assert coordinator.lost_requests == 1
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize("send", [False, True])
+@pytest.mark.parametrize("error", [ValueError, ServerTimeoutError, TimeoutError])
+async def test_other_errors_are_not_lost_requests(hass, send, error):
+    """A request failing for another reason, or timing out, is not counted as lost."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    call = coordinator.async_send_data if send else coordinator.async_fetch_data
+    with (
+        patch("moonraker_api.MoonrakerClient.call_method", side_effect=error),
+        pytest.raises(UpdateFailed),
+    ):
+        await call(METHODS.PRINTER_INFO)
+    assert coordinator.lost_requests == 0
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize("send", [False, True])
+async def test_cancelled_caller_is_not_a_lost_request(hass, send):
+    """Cancelling the calling task still cancels it, and is not counted."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+    started = asyncio.Event()
+
+    async def _never_answers(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    call = coordinator.async_send_data if send else coordinator.async_fetch_data
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=_never_answers):
+        task = hass.async_create_task(call(METHODS.PRINTER_INFO))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert coordinator.lost_requests == 0
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_setup_retries_when_connection_drops_during_printer_info(hass):
+    """A printer.info request lost to a websocket drop retries the entry."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "moonraker_api.MoonrakerClient.call_method",
+            side_effect=asyncio.CancelledError,
+        ),
+        patch("custom_components.moonraker.MoonrakerApiClient.stop") as mock_stop,
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    mock_stop.assert_awaited()
+
+
+async def test_setup_stays_loaded_when_platform_unload_fails(
+    hass, get_default_api_response, caplog
+):
+    """If a platform won't unload, the entry keeps its client instead of retrying."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+
+    async def _drop_history(method, **_kwargs):
+        if method == METHODS.SERVER_HISTORY_TOTALS.value:
+            raise asyncio.CancelledError
+        return get_default_api_response
+
+    with (
+        patch("moonraker_api.MoonrakerClient.call_method", side_effect=_drop_history),
+        patch(
+            "custom_components.moonraker.async_unload_entry",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch("custom_components.moonraker.MoonrakerApiClient.stop") as mock_stop,
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert config_entry.entry_id in hass.data[DOMAIN]
+    mock_stop.assert_not_awaited()
+    assert "reload the integration to restore missing entities" in caplog.text
+
+
+async def test_cancelled_setup_is_not_retried(hass):
+    """Cancelling setup itself while printer.info runs still cancels it."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="test")
+    config_entry.add_to_hass(hass)
+    started = asyncio.Event()
+
+    async def _never_answers(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch("moonraker_api.MoonrakerClient.call_method", side_effect=_never_answers):
+        task = hass.async_create_task(async_setup_entry(hass, config_entry))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

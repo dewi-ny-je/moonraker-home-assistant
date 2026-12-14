@@ -4,8 +4,18 @@ Camera
 * Livestream of any camera configured in crownest. |cam_image|
 
   * Current issue: Not supporting FLSUN or Creality SonicPad
+  * Webcams whose service is not an MJPEG stream (for example ``iframe`` or
+    ``webrtc-*``) are shown by refreshing their snapshot URL instead of using the
+    stream URL. This also covers the remote screen ("gui" webcam) of the Snapmaker
+    U1 extended firmware. Snapshots on the printer use HTTPS when TLS is enabled
+    and send the configured API key.
 
 * Thumbnail of the current print. (Your slicer needs to generate the thumbnail image) |thum_image|
+
+  * If the file metadata names a thumbnail that does not exist, and the thumbnail
+    is in a folder of its own (``.thumbs/<file>/``), the largest image in that
+    folder is shown instead. QIDI firmware does this for ``.gcode.3mf`` plates: it
+    saves ``plate_<n>.png`` but always reports ``plate_1.png``.
 
 .. _camera_config:
 
