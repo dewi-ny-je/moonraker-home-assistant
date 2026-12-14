@@ -15,6 +15,7 @@
 - [ ] `pre-commit run --all-files`
 - [ ] `scripts/test_strict`
 - [ ] `scripts/docs_build` if documentation changed
+- [ ] `docs/` (and README if relevant) updated for new or changed behaviour, or the PR has the `no-docs-needed` label
 - [ ] New or changed behaviour has regression coverage
 - [ ] The PR does not contain credentials or sensitive logs
 
