@@ -159,8 +159,8 @@ for the meaning of each value.
     - Toolchanges done in the current print.
     - From Klipper (mmu, num_toolchanges)
   * - MMU Encoder Flow Rate
-    - Measured flow rate in %. Values below 100% hint at under-extrusion. One sensor per encoder, created only when the MMU has one.
-    - From Klipper (mmu_encoder, flow_rate)
+    - Measured flow rate in %. Values below 100% hint at under-extrusion. One sensor per encoder, created only when the MMU has one. Without a separate ``mmu_encoder`` object, the encoder that Happy Hare reports inside ``mmu`` is used.
+    - From Klipper (mmu_encoder, flow_rate) or (mmu, encoder, flow_rate)
   * - MMU Gate 0 to MMU Gate N
     - Filament material in each gate. Color, name, status, spool_id and temperature are attributes. Disabled by default.
     - From Klipper (mmu, gate_material, gate_color, gate_name, gate_status, gate_spool_id, gate_temperature)

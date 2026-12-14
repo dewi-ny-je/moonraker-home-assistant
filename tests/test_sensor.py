@@ -2229,12 +2229,12 @@ async def test_mmu_without_num_gates(hass, get_default_api_response):
 
 
 async def test_mmu_query_failure(hass, get_default_api_response):
-    """A failing mmu probe does not abort sensor setup."""
+    """A failing mmu probe only skips the gate sensors."""
     _add_mmu(get_default_api_response, _mmu_status())
 
     def _call_method_side_effect(method, *args, **kwargs):
         if method == "printer.objects.query" and kwargs.get("objects") == {
-            "mmu": ["num_gates"]
+            "mmu": ["num_gates", "encoder"]
         }:
             raise TimeoutError
         return get_default_api_response
@@ -2243,10 +2243,30 @@ async def test_mmu_query_failure(hass, get_default_api_response):
         "moonraker_api.MoonrakerClient.call_method",
         side_effect=_call_method_side_effect,
     ):
-        await _setup_entry(hass)
+        config_entry = await _setup_entry(hass)
 
-    assert hass.states.get("sensor.mainsail_mmu_action") is None
-    assert hass.states.get("sensor.mainsail_bed_temperature") is not None
+    assert hass.states.get("sensor.mainsail_mmu_action").state == "Idle"
+    assert hass.states.get("sensor.mainsail_mmu_encoder_flow_rate").state == "97"
+    entity_registry = get_entity_registry(hass)
+    entries = er.async_entries_for_config_entry(entity_registry, config_entry.entry_id)
+    assert not [e for e in entries if e.unique_id.startswith("test_mmu_gate_")]
+
+
+@pytest.mark.parametrize(
+    "encoder, value",
+    [({"flow_rate": 95}, "95"), ({"encoder_pos": 1.0}, None), (None, None)],
+)
+async def test_mmu_encoder_in_mmu_object(
+    hass, get_default_api_response, encoder, value
+):
+    """Without an mmu_encoder object, the flow rate comes from mmu.encoder."""
+    mmu = _mmu_status()
+    mmu["encoder"] = encoder
+    _add_mmu(get_default_api_response, mmu, encoders=())
+    await _setup_entry(hass)
+
+    state = hass.states.get("sensor.mainsail_mmu_encoder_flow_rate")
+    assert (state.state if state else None) == value
 
 
 async def test_mmu_setup_skipped_when_object_list_fails():

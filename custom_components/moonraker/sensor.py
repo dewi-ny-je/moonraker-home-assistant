@@ -1115,6 +1115,18 @@ def create_mmu_encoder_sensor_description(obj):
     )
 
 
+# Happy Hare also reports the active unit's encoder inside the mmu object.
+MMU_ENCODER_FLOW_RATE_SENSOR = MoonrakerSensorDescription(
+    key="mmu_encoder_flow_rate",
+    name="MMU Encoder Flow Rate",
+    value_fn=lambda sensor: _mmu_value(sensor, "encoder")["flow_rate"],
+    subscriptions=[(MMU_OBJECT, "encoder")],
+    icon="mdi:speedometer",
+    unit=PERCENTAGE,
+    state_class=SensorStateClass.MEASUREMENT,
+)
+
+
 async def async_setup_mmu_sensors(coordinator, entry, async_add_entities):
     """Happy Hare MMU sensors."""
     try:
@@ -1128,23 +1140,27 @@ async def async_setup_mmu_sensors(coordinator, entry, async_add_entities):
 
     try:
         mmu_query = await coordinator.async_fetch_data(
-            METHODS.PRINTER_OBJECTS_QUERY, {OBJ: {MMU_OBJECT: ["num_gates"]}}
+            METHODS.PRINTER_OBJECTS_QUERY,
+            {OBJ: {MMU_OBJECT: ["num_gates", "encoder"]}},
         )
     except UpdateFailed:
-        _LOGGER.debug("`%s` query failed, don't setup MMU sensors", MMU_OBJECT)
-        return
+        _LOGGER.debug("`%s` query failed, don't setup MMU gate sensors", MMU_OBJECT)
+        mmu_query = {}
 
-    num_gates = _as_int(
-        (mmu_query.get("status") or {}).get(MMU_OBJECT, {}).get("num_gates")
-    )
+    mmu_status = (mmu_query.get("status") or {}).get(MMU_OBJECT) or {}
+    num_gates = _as_int(mmu_status.get("num_gates"))
 
     sensors = list(MMU_SENSORS)
-    sensors.extend(
+    encoder_sensors = [
         create_mmu_encoder_sensor_description(obj)
         for obj in objects
         if obj.split(maxsplit=1)[:1] == [MMU_ENCODER_OBJECT]
         and len(obj.split(maxsplit=1)) == 2
-    )
+    ]
+    encoder = mmu_status.get("encoder")
+    if not encoder_sensors and isinstance(encoder, dict) and "flow_rate" in encoder:
+        encoder_sensors.append(MMU_ENCODER_FLOW_RATE_SENSOR)
+    sensors.extend(encoder_sensors)
     sensors.extend(
         create_mmu_gate_sensor_description(gate) for gate in range(num_gates or 0)
     )
